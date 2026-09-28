@@ -29,7 +29,7 @@ import {
   type StreamConfig,
 } from "./simulator";
 
-import { Globe, PanelRight, Upload } from "lucide-react";
+import { Globe, PanelRight, Upload, ListTree } from "lucide-react";
 import { ReloadIcon } from "./icons";
 import { AxDomOverlay } from "./components/ax-dom-overlay";
 import { AxStateProvider } from "./components/ax-state-provider";
@@ -46,6 +46,8 @@ import { ServeSimToaster } from "./components/app-toasts";
 import { SimulatorResizeSizeBadge } from "./components/simulator-resize-size-badge";
 import { StreamStatusPill } from "./components/stream-status-pill";
 import { ToolsPanel } from "./components/tools-panel";
+import { AxDomPanel } from "./components/ax-dom-panel";
+import { AxFindBar } from "./components/ax-find-bar";
 import {
   CODEC_PREFERENCE_STORAGE_KEY,
   type CodecPreference,
@@ -827,6 +829,14 @@ function AppWithConfig({
     240,
     720,
   );
+  
+  const [domPanelOpen, setDomPanelOpen] = useState(false);
+  const { width: domPanelWidth, onPointerDown: onDomResize } = useResizableWidth(
+    "serve-sim:dom-panel-width",
+    320,
+    240,
+    600,
+  );
   const { width: devtoolsPanelWidth, onPointerDown: onDevtoolsResize } = useResizableWidth(
     "serve-sim:devtools-panel-width",
     DEVTOOLS_PANEL_WIDTH,
@@ -1020,9 +1030,11 @@ function AppWithConfig({
   };
   const shiftForRightPanel = foldable ? rightPanelWidthPx : shiftToClear(rightPanelWidthPx);
   const shiftForLeftPanel = foldable ? (gridOpen ? gridPanelWidth : 0) : shiftToClear(gridOpen ? gridPanelWidth : 0);
+  
+  const isAxActive = axOverlayEnabled || domPanelOpen || panelOpen;
 
   return (
-    <AxStateProvider endpoint={axOverlayEnabled ? config?.axEndpoint : undefined}>
+    <AxStateProvider endpoint={isAxActive ? config?.axEndpoint : undefined}>
     <div
       className="flex flex-col items-center justify-center h-screen bg-page py-6 gap-3 font-system box-border"
       style={{
@@ -1288,16 +1300,31 @@ function AppWithConfig({
         </div>
       </div>
 
-      {/* The left device sidebar + its rail live in App so they persist across
-          stream swaps; AppWithConfig only renders the streaming-specific UI. */}
+      <AxFindBar />
 
-      {/* Right-edge rail: tools + WebKit DevTools. */}
+      <AxDomPanel
+        open={domPanelOpen}
+        onClose={() => setDomPanelOpen(false)}
+        overlayEnabled={axOverlayEnabled}
+        onToggleOverlay={() => setAxOverlayEnabled((enabled) => !enabled)}
+        width={domPanelWidth}
+      />
+      <ResizeHandle
+        panelWidth={domPanelWidth}
+        visible={domPanelOpen}
+        onPointerDown={onDomResize}
+        ariaLabel="Resize DOM panel"
+        side="left"
+      />
+
+      {/* Right-edge rail: tools + WebKit DevTools + DOM Inspector */}
       <div
-        className={`fixed top-3 right-3 flex flex-col gap-1 p-1 bg-panel-bg border border-white/8 rounded-[10px] backdrop-blur-[12px] [-webkit-backdrop-filter:blur(12px)] [transition:opacity_0.18s_ease] z-40 ${(panelOpen || devtoolsOpen) ? "opacity-0 pointer-events-none" : "opacity-100 pointer-events-auto"}`}
+        className={`fixed top-3 right-3 flex flex-col gap-1 p-1 bg-panel-bg border border-white/8 rounded-[10px] backdrop-blur-[12px] [-webkit-backdrop-filter:blur(12px)] [transition:opacity_0.18s_ease] z-40 ${(panelOpen || devtoolsOpen || domPanelOpen) ? "opacity-0 pointer-events-none" : "opacity-100 pointer-events-auto"}`}
       >
         <button
           onClick={() => {
             setDevtoolsOpen(false);
+            setDomPanelOpen(false);
             setPanelOpen((o) => !o);
           }}
           className="w-[30px] h-[30px] flex items-center justify-center bg-transparent border-none rounded-md text-[#8e8e93] cursor-pointer [transition:background_0.15s_ease,color_0.15s_ease] hover:bg-white/8 hover:text-white"
@@ -1310,6 +1337,7 @@ function AppWithConfig({
         <button
           onClick={() => {
             setPanelOpen(false);
+            setDomPanelOpen(false);
             setDevtoolsOpen((o) => !o);
           }}
           className="w-[30px] h-[30px] flex items-center justify-center bg-transparent border-none rounded-md text-[#8e8e93] cursor-pointer [transition:background_0.15s_ease,color_0.15s_ease] hover:bg-white/8 hover:text-white"
@@ -1318,6 +1346,19 @@ function AppWithConfig({
           title="WebKit DevTools"
         >
           <Globe size={18} strokeWidth={1.75} />
+        </button>
+        <button
+          onClick={() => {
+            setPanelOpen(false);
+            setDevtoolsOpen(false);
+            setDomPanelOpen((o) => !o);
+          }}
+          className="w-[30px] h-[30px] flex items-center justify-center bg-transparent border-none rounded-md text-[#8e8e93] cursor-pointer [transition:background_0.15s_ease,color_0.15s_ease] hover:bg-white/8 hover:text-white"
+          aria-label="Open DOM Inspector"
+          aria-pressed={domPanelOpen}
+          title="DOM Inspector"
+        >
+          <ListTree size={18} strokeWidth={1.75} />
         </button>
       </div>
 

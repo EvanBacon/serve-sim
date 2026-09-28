@@ -58,11 +58,11 @@ export const AxTarget = memo(function AxTarget({
         top: `${(visibleFrame.y / screen.height) * 100}%`,
         width: `${(visibleFrame.width / screen.width) * 100}%`,
         height: `${(visibleFrame.height / screen.height) * 100}%`,
-        borderColor: selected ? "#60a5fa" : highlighted ? "#fbbf24" : "#34d399",
+        borderColor: selected ? "#eab308" : highlighted ? "#fde047" : "#34d399",
         background: selected
-          ? "rgba(96,165,250,0.24)"
+          ? "rgba(234,179,8,0.4)"
           : highlighted
-          ? "rgba(245,158,11,0.28)"
+          ? "rgba(253,224,71,0.2)"
           : "rgba(16,185,129,0.12)",
       }}
     />

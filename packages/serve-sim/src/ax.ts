@@ -42,33 +42,54 @@ function normalizeAxTree(roots: RawAxeNode[]): AxSnapshot {
   const screen = chooseScreenFrame(roots);
   const elements: AxElement[] = [];
 
-  const visit = (node: RawAxeNode, path: string) => {
-    if (elements.length >= MAX_ELEMENTS) return;
+  const visit = (node: RawAxeNode, path: string): import("./ax-shared").AxNode | null => {
+    if (elements.length >= MAX_ELEMENTS) return null;
 
     const frame = node.frame;
     const isScreenSized = sameRect(frame, screen);
 
+    const axNode: import("./ax-shared").AxNode = {
+      id: node.AXUniqueId ?? path,
+      path,
+      label: node.AXLabel ?? "",
+      value: node.AXValue ?? "",
+      role: node.role_description,
+      type: node.type,
+      enabled: node.enabled !== false,
+      frame,
+    };
+
     if (!isScreenSized) {
-      elements.push({
-        id: node.AXUniqueId ?? path,
-        path,
-        label: node.AXLabel ?? "",
-        value: node.AXValue ?? "",
-        role: node.role_description,
-        type: node.type,
-        enabled: node.enabled !== false,
-        frame,
-      });
+      elements.push(axNode);
     }
 
+    const children: import("./ax-shared").AxNode[] = [];
     for (let index = 0; index < node.children.length && elements.length < MAX_ELEMENTS; index++) {
-      visit(node.children[index]!, `${path}.${index}`);
+      const child = visit(node.children[index]!, `${path}.${index}`);
+      if (child) children.push(child);
     }
+    
+    if (children.length > 0) axNode.children = children;
+    return axNode;
   };
 
+  const treeChildren: import("./ax-shared").AxNode[] = [];
   for (let index = 0; index < roots.length && elements.length < MAX_ELEMENTS; index++) {
-    visit(roots[index]!, String(index));
+    const child = visit(roots[index]!, String(index));
+    if (child) treeChildren.push(child);
   }
+
+  const virtualRoot: import("./ax-shared").AxNode = {
+    id: "Root",
+    path: "Root",
+    label: "Screen",
+    value: "",
+    role: "Screen",
+    type: "Screen",
+    enabled: true,
+    frame: screen,
+    children: treeChildren,
+  };
 
   return {
     screen: {
@@ -76,6 +97,7 @@ function normalizeAxTree(roots: RawAxeNode[]): AxSnapshot {
       height: screen.height,
     },
     elements,
+    tree: virtualRoot,
   };
 }
 

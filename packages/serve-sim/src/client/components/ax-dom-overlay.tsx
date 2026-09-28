@@ -25,9 +25,9 @@ export function AxDomOverlay({ projection, screenConfig }: { projection?: DuoPro
       {snapshot.elements.map((element) => {
         const key = axElementKey(element), f = element.frame;
         const polygons = projectDuoRect(projection, duoAxFrame(f, screenConfig));
-        const color = key === selectedKey ? "#60a5fa" : key === highlightedKey ? "#fbbf24" : "#34d399";
+        const color = key === selectedKey ? "#eab308" : key === highlightedKey ? "#fde047" : "#34d399";
         return polygons.map((polygon, index) => <polygon key={`${key}:${index}`}
-          points={polygon.map((p) => p.join(",")).join(" ")} fill={color} fillOpacity={0.15} stroke={color} strokeWidth={1} vectorEffect="non-scaling-stroke"
+          points={polygon.map((p) => p.join(",")).join(" ")} fill={color} fillOpacity={key === selectedKey ? 0.4 : 0.15} stroke={color} strokeWidth={1} vectorEffect="non-scaling-stroke"
           className="pointer-events-auto cursor-pointer" data-ax-key={key} role="button" tabIndex={0} aria-label={element.label || element.role || "AX element"}
           onPointerDown={(event) => event.stopPropagation()}
           onClick={() => setSelectedKey(key)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setSelectedKey(key); } }}

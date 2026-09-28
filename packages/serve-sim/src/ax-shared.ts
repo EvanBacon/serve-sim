@@ -18,8 +18,13 @@ export interface AxElement {
   frame: AxRect;
 }
 
+export interface AxNode extends AxElement {
+  children?: AxNode[];
+}
+
 export interface AxSnapshot {
   screen: { width: number; height: number };
   elements: AxElement[];
+  tree?: AxNode;
   errors?: string[];
 }

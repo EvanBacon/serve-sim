@@ -310,8 +310,8 @@ final class AccessibilityBridge: NSObject {
         guard let macIMP = translator.method(for: macSel) else { return [] }
         let toMacElement = unsafeBitCast(macIMP, to: MacFunc.self)
 
-        let step: CGFloat = 32
-        var pointBudget = 600  // safety cap for misbehaving sims
+        let step: CGFloat = 16
+        var pointBudget = 2400  // safety cap for misbehaving sims
         var discovered: [[String: Any]] = []
 
         var y = bounds.minY + step / 2
