@@ -2351,6 +2351,7 @@ async function serve(
   allowExec = false,
   onListening?: (port: number) => Promise<void>,
   requireTokenOnLoopback = false,
+  restrictDevices = false,
 ) {
   // Boot the target simulators; the preview server streams them in-process
   // (no spawned helper). Sessions are created lazily on the first stream request.
@@ -2373,6 +2374,7 @@ async function serve(
   const middleware = simMiddleware({
     basePath: "/",
     device: targetDevice,
+    ...(restrictDevices ? { restrictToDevices: targetDevices } : {}),
     codec,
     initialState,
     proxyHelpers: true,
@@ -2607,6 +2609,11 @@ program
     "Use this CoreSimulator device set instead of Xcode's default (simctl --set). " +
       "Applies to subcommands too. Also read from SERVE_SIM_DEVICE_SET.",
   )
+  .option(
+    "--restrict-devices",
+    "Serve only the simulators named on the command line, for a shared Mac; " +
+      "DevTools are off (preview server only)",
+  )
   .option("-l, --list [device]", "List running streams")
   .option("-k, --kill [device]", "Kill running stream(s)")
   .addHelpText(
@@ -2653,6 +2660,14 @@ Remote (another Mac, Linux, a cloud agent; see docs/remote.md):
         process.exit(1);
       }
       process.env[ROLLING_BUFFER_ENV] = value;
+    }
+    if (opts.restrictDevices && (opts.detach || opts.preview === false)) {
+      console.error("--restrict-devices applies to the preview server; drop --detach and --no-preview.");
+      process.exit(1);
+    }
+    if (opts.restrictDevices && devices.length === 0) {
+      console.error("--restrict-devices serves the simulators named on the command line; name at least one.");
+      process.exit(1);
     }
     if (opts.list !== undefined) {
       listStreams(typeof opts.list === "string" ? opts.list : undefined);
@@ -2725,6 +2740,7 @@ Remote (another Mac, Linux, a cloud agent; see docs/remote.md):
         !!opts.allowExec,
         onListening,
         tunneled,
+        !!opts.restrictDevices,
       );
     }
   });
