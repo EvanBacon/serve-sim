@@ -2661,14 +2661,6 @@ Remote (another Mac, Linux, a cloud agent; see docs/remote.md):
       }
       process.env[ROLLING_BUFFER_ENV] = value;
     }
-    if (opts.restrictDevices && (opts.detach || opts.preview === false)) {
-      console.error("--restrict-devices applies to the preview server; drop --detach and --no-preview.");
-      process.exit(1);
-    }
-    if (opts.restrictDevices && devices.length === 0) {
-      console.error("--restrict-devices serves the simulators named on the command line; name at least one.");
-      process.exit(1);
-    }
     if (opts.list !== undefined) {
       listStreams(typeof opts.list === "string" ? opts.list : undefined);
       return;
@@ -2676,6 +2668,14 @@ Remote (another Mac, Linux, a cloud agent; see docs/remote.md):
     if (opts.kill !== undefined) {
       killStreams(typeof opts.kill === "string" ? opts.kill : undefined);
       return;
+    }
+    if (opts.restrictDevices && (opts.detach || opts.preview === false)) {
+      console.error("--restrict-devices applies to the preview server; drop --detach and --no-preview.");
+      process.exit(1);
+    }
+    if (opts.restrictDevices && devices.length === 0) {
+      console.error("--restrict-devices serves the simulators named on the command line; name at least one.");
+      process.exit(1);
     }
     const startPort: number | undefined = opts.port;
     let onListening: ((port: number) => Promise<void>) | undefined;
