@@ -74,6 +74,7 @@
     "src/recording-index.ts",
     "src/recording.ts",
     "src/remote-actions.ts",
+    "src/request-context.ts",
     "src/request-trust.ts",
     "src/rolling-buffer.ts",
     "src/runtime.ts",
