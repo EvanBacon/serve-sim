@@ -12,12 +12,17 @@ import { createStreamReadStats, noteStreamFrame, type StreamReadStats } from "..
  *
  * Failures (a 503 with a reason, an empty response, a dropped stream) are
  * exposed as `error` and retried with exponential backoff capped at 10 s; see
- * `runStreamWithRetry`. `error` clears on the next frame.
+ * `runStreamWithRetry`. `error` clears on the next frame. `readIdleMs` also
+ * retries a connection that stays open without delivering bytes (#103).
  *
  * Screen config (dimensions / orientation) is no longer polled here — it
  * arrives over the input WebSocket — so this hook only deals with frame bytes.
  */
-export function useMjpegStream(streamUrl: string | null, onStreamingChange?: (streaming: boolean) => void) {
+export function useMjpegStream(
+  streamUrl: string | null,
+  onStreamingChange?: (streaming: boolean) => void,
+  readIdleMs?: number,
+) {
   const streamingCallback = useRef(onStreamingChange);
   streamingCallback.current = onStreamingChange;
   const subscribersRef = useRef<Set<(blobUrl: string) => void>>(new Set());
@@ -60,6 +65,7 @@ export function useMjpegStream(streamUrl: string | null, onStreamingChange?: (st
       url: fetchUrlObj.toString(),
       signal: controller.signal,
       stats,
+      readIdleMs,
       connect: () => {
         const parser = createMjpegFrameParser(emit);
         return (chunk) => {
@@ -79,7 +85,7 @@ export function useMjpegStream(streamUrl: string | null, onStreamingChange?: (st
       streamingCallback.current?.(false);
       controller.abort();
     };
-  }, [streamUrl]);
+  }, [streamUrl, readIdleMs]);
 
   return { subscribeFrame, frame: null, error, stats: statsRef.current };
 }

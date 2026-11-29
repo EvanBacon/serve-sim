@@ -5,6 +5,7 @@ import {
   isAvccSupported,
   type AvccChunkType,
 } from "../avcc-codec.js";
+import { readIdleCanceller, STREAM_READ_IDLE_MS } from "../utils/stream-retry";
 import { noteStreamChunk, type StreamReadStats } from "../utils/stream-stale-diagnostics";
 
 export interface UseAvccStreamOptions {
@@ -183,6 +184,7 @@ export function useAvccStream({
       // Each HTTP response is a self-contained stream that opens with its own
       // description — drop any partial bytes left over from a dropped connection.
       demuxer.reset();
+      let idle: ReturnType<typeof readIdleCanceller> | undefined;
       try {
         const res = await fetch(`${url}/stream.avcc`, {
           signal: controller.signal,
@@ -190,11 +192,15 @@ export function useAvccStream({
         const reader = res.body?.getReader();
         if (!reader) return;
         if (statsRef.current) statsRef.current.connections++;
+        // A connection that stays open without bytes (#103) is cancelled
+        // and retried like a dropped one.
+        idle = readIdleCanceller(reader, STREAM_READ_IDLE_MS);
         for (;;) {
           if (statsRef.current) statsRef.current.readPending = true;
           const { done, value } = await reader.read().finally(() => { if (statsRef.current) statsRef.current.readPending = false; });
           if (done) break;
-          if (!value) continue;
+          if (!value?.length) continue;
+          idle.arm();
           noteStreamChunk(statsRef.current, value.length);
           for (const chunk of demuxer.push(value)) {
             handleChunk(chunk.type, chunk.payload);
@@ -204,6 +210,7 @@ export function useAvccStream({
       } catch {
         /* aborted or network error — falls through to retry */
       } finally {
+        idle?.clear();
         if (isLive()) scheduleRetry();
       }
     };

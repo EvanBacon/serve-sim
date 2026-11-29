@@ -1,4 +1,4 @@
-import type { StreamError } from "../utils/stream-retry";
+import { STREAM_IDLE_ERROR, type StreamError } from "../utils/stream-retry";
 
 /** One-line label for a stream error, e.g. "3D model_lookup" or "HTTP 503". */
 function streamErrorLabel(error: StreamError): string {
@@ -8,7 +8,9 @@ function streamErrorLabel(error: StreamError): string {
 }
 
 export function StreamStatusPill({ streaming, error }: { streaming: boolean; error?: StreamError | null }) {
-  const failed = !streaming && error != null;
+  // A read-idle cancel (a silent-but-open stream) is a reconnect in progress, not a failure:
+  // keep "connecting" through its retry wait instead of flashing red.
+  const failed = !streaming && error != null && error.error !== STREAM_IDLE_ERROR;
   const color = streaming
     ? "var(--serve-sim-success)"
     : failed
