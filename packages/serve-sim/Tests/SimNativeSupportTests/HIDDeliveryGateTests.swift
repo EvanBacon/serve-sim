@@ -147,6 +147,48 @@ final class HIDDeliveryGateTests: XCTestCase {
         XCTAssertEqual(last, .deliver(reconnect: false))
     }
 
+    /// First tap after a fresh boot: the begin's state read finished, the
+    /// end's stalled past the timeout. Dropping only the end left the finger
+    /// down (a long-press, then SpringBoard edit mode; 4/80 trials).
+    func testTimedOutStateReadStillDeliversATouchUp() {
+        let hold = NSCondition()
+        var stuck = false
+        let gate = HIDDeliveryGate(readState: {
+            hold.lock()
+            while stuck { hold.wait() }
+            hold.unlock()
+            return 3
+        }, timeout: 0.05)
+        XCTAssertEqual(gate.admit(), .deliver(reconnect: false)) // begin
+        hold.lock(); stuck = true; hold.unlock()
+        let t0 = Date()
+        XCTAssertEqual(gate.admit(release: true), .deliver(reconnect: false)) // end
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 0.2)
+        // New input is still dropped while the read is stuck.
+        XCTAssertEqual(gate.admit(), .drop(log: "[hid] Dropping input: simulator state could not be read in time"))
+        XCTAssertEqual(gate.admit(release: true), .deliver(reconnect: false))
+        hold.lock(); stuck = false; hold.broadcast(); hold.unlock()
+    }
+
+    func testATouchUpIsStillDroppedWhenTheDeviceIsNotBootedOrNeedsAReconnect() {
+        var state = 4
+        let hold = NSCondition()
+        var stuck = false
+        let gate = HIDDeliveryGate(readState: {
+            hold.lock()
+            while stuck { hold.wait() }
+            hold.unlock()
+            return state
+        }, timeout: 0.05)
+        // A completed non-Booted read drops a touch-up like any input.
+        guard case .drop = gate.admit(release: true) else { return XCTFail("expected drop while Shutting Down") }
+        // A stalled read after that must not send the up to the dead client.
+        state = 3
+        hold.lock(); stuck = true; hold.unlock()
+        guard case .drop = gate.admit(release: true) else { return XCTFail("expected drop pending reconnect") }
+        hold.lock(); stuck = false; hold.broadcast(); hold.unlock()
+    }
+
     func testIsClientNotReadyIsHIDError2() {
         let domain = "SimulatorKit.SimDeviceLegacyHIDClient.HIDError"
         XCTAssertTrue(HIDDeliveryGate.isClientNotReady(domain: domain, code: 2))

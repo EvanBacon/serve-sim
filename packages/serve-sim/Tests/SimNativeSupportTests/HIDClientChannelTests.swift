@@ -287,4 +287,36 @@ final class HIDClientChannelTests: XCTestCase {
         let h = Harness(); h.setup()
         XCTAssertFalse(h.channel.send { _ in false })
     }
+
+    /// A tap whose end hits a stalled `SimDevice.state` read must still
+    /// release the finger it put down (first tap after a fresh boot).
+    func testTapEndIsSentWhenOnlyItsStateReadStalls() {
+        let hold = NSCondition()
+        var stuck = false
+        let gate = HIDDeliveryGate(readState: {
+            hold.lock()
+            while stuck { hold.wait() }
+            hold.unlock()
+            return 3
+        }, timeout: 0.05)
+        var logs: [String] = []
+        let channel = HIDClientChannel<FakeClient>(
+            gate: gate,
+            connect: { FakeClient() },
+            log: { logs.append($0) },
+            didReconnect: {},
+            now: { 0 },
+            notReadyLimit: 30,
+            notReadyProbeInterval: 0.5
+        )
+        XCTAssertTrue(channel.connect())
+        var sent: [String] = []
+        XCTAssertTrue(channel.send({ _ in sent.append("begin"); return true }))
+        hold.lock(); stuck = true; hold.unlock()
+        XCTAssertTrue(channel.send({ _ in sent.append("end"); return true }, release: true))
+        XCTAssertFalse(channel.send({ _ in sent.append("begin2"); return true }))
+        XCTAssertEqual(sent, ["begin", "end"])
+        XCTAssertEqual(logs, ["[hid] Dropping input: simulator state could not be read in time"])
+        hold.lock(); stuck = false; hold.broadcast(); hold.unlock()
+    }
 }
