@@ -41,7 +41,7 @@ To convert pixel coords to normalized, divide by the display dimensions reported
 
 A complete touch is a sequence of `begin` → 0 or more `move` → `end`. It must fit inside a single `gesture` call: pass a JSON **array** of steps (see the recipes below). Split across calls, the finger stays down between them, and a realistic gap between invocations makes the `begin` read as a long-press.
 
-Each step may also carry `delayMs` (non-negative number): how long to wait after sending it before the next step, default `16` (~one 60fps frame). It is CLI-only and is not sent to the simulator.
+Each step may also carry `delayMs` (non-negative number, at most 60000): how long to wait after sending it before the next step, default `16` (~one 60fps frame). It is CLI-only and is not sent to the simulator.
 
 Invalid input fails before anything is sent: the CLI prints the problem (naming `step N/M` for arrays) to stderr and exits 1. If the server reports a step was not delivered, the CLI also exits 1.
 

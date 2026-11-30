@@ -40,11 +40,14 @@ For headless flows that don't need the browser, drive the simulator entirely
 through `serve-sim` subcommands against a running server:
 
 - `serve-sim tap <x> <y> [-d udid]` — single-shot tap at normalized (0..1)
-  screen coords. Prefer this over `serve-sim gesture` for taps: each `gesture`
-  call opens its own WebSocket, so two back-to-back `begin`/`end` invocations
-  land far enough apart to register as a long-press.
-- `serve-sim gesture '<json>' [-d udid]` — for drags or multi-step gestures
-  that need explicit `begin`/`move`/`end` events.
+  screen coords. Prefer this over `serve-sim gesture` for simple taps.
+- `serve-sim gesture '<json>' [-d udid]` — for drags, swipes, or multi-step
+  gestures. Pass the whole touch sequence (`begin` → `move` × N → `end`) as one
+  JSON array in a single call; the CLI sends every step in order, waiting each
+  step's `delayMs` (default 16ms). A legacy single `{...}` object is still
+  accepted. Don't split a touch across calls — the finger stays down between
+  them and the held `begin` registers as a long-press. See
+  [skills/serve-sim/references/gestures.md](skills/serve-sim/references/gestures.md).
 - `serve-sim button [home|lock|…] [-d udid]` — hardware button.
 - `serve-sim camera …` — inject the dylib, hot-swap source, toggle mirror.
 - `serve-sim ui <option> [value] [-d udid]` — simulator-wide UI options

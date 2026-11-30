@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { HID_EDGE_BOTTOM, HID_EDGE_LEFT } from "../client/simulator/orientation";
 import {
   DEFAULT_STEP_DELAY_MS,
+  MAX_STEP_DELAY_MS,
   MULTI_TOUCH_TAG,
   TOUCH_TAG,
   gestureStepFrames,
@@ -54,6 +55,14 @@ describe("parseGestureSteps", () => {
     expect(() => parseGestureSteps('{"type":"begin","x":1.5,"y":0.5}')).toThrow(
       "normalized 0..1 coords",
     );
+  });
+
+  it("rejects a delayMs above the 60s cap, naming the step", () => {
+    expect(MAX_STEP_DELAY_MS).toBe(60_000);
+    expect(parseGestureSteps('{"type":"begin","x":0.5,"y":0.5,"delayMs":60000}')[0]!.delayMs).toBe(60_000);
+    expect(() =>
+      parseGestureSteps('[{"type":"begin","x":0.5,"y":0.5},{"type":"end","x":0.5,"y":0.5,"delayMs":60001}]'),
+    ).toThrow('step 2/2: "delayMs" must be at most 60000 ms, got 60001');
   });
 
   it("rejects a negative delayMs", () => {

@@ -35,6 +35,9 @@ export type GestureStep = (SingleTouch | MultiTouch) & { delayMs?: number };
 /** Inter-step delay when a step doesn't specify `delayMs` (~one 60fps frame). */
 export const DEFAULT_STEP_DELAY_MS = 16;
 
+/** Upper bound for a step's `delayMs`, so a typo can't hang the CLI with the finger down. */
+export const MAX_STEP_DELAY_MS = 60_000;
+
 /** WS opcodes: single touch (`SimHID.touch`) and two-finger touch (`multiTouch`). */
 export const TOUCH_TAG = 0x03;
 export const MULTI_TOUCH_TAG = 0x05;
@@ -92,6 +95,9 @@ function validateStep(step: unknown, index: number, total: number): GestureStep 
   }
   if (delayMs !== undefined && (typeof delayMs !== "number" || !Number.isFinite(delayMs) || delayMs < 0)) {
     throw new Error(`Invalid ${label}: "delayMs" must be a non-negative number, got ${JSON.stringify(delayMs)}`);
+  }
+  if (typeof delayMs === "number" && delayMs > MAX_STEP_DELAY_MS) {
+    throw new Error(`Invalid ${label}: "delayMs" must be at most ${MAX_STEP_DELAY_MS} ms, got ${delayMs}`);
   }
   const t = type as TouchType;
   const wait = delayMs === undefined ? {} : { delayMs: delayMs as number };
