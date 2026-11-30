@@ -55,7 +55,7 @@ import {
 import { WebKitDevtoolsPanel } from "./components/webkit-devtools-panel";
 import { useMediaDrop } from "./hooks/use-media-drop";
 import { useMjpegStream } from "./hooks/use-mjpeg-stream";
-import type { StreamError } from "./utils/stream-retry";
+import { STREAM_READ_IDLE_MS, type StreamError } from "./utils/stream-retry";
 import { useAvccStream } from "./hooks/use-avcc-stream";
 import { useResizableWidth } from "./hooks/use-resizable-width";
 import { useRecordingToast, useScreenshotToast } from "./hooks/use-screenshot-toast";
@@ -567,7 +567,7 @@ function AppWithConfig({
   const serverForcesMjpeg = config.codec === "mjpeg";
   const useAvccVideo =
     !serverForcesMjpeg && avcc.supported && !avccFallback.fellBack && !preferMjpeg && !forceMjpeg && codecPreference !== "mjpeg";
-  const mjpeg = useMjpegStream(foldable || useAvccVideo ? null : config.streamUrl);
+  const mjpeg = useMjpegStream(foldable || useAvccVideo ? null : config.streamUrl, undefined, STREAM_READ_IDLE_MS);
   const [duoStreamError, setDuoStreamError] = useState<StreamError | null>(null);
   const streamError = foldable ? duoStreamError : useAvccVideo ? null : mjpeg.error;
 
@@ -1288,6 +1288,7 @@ function AppWithConfig({
                 codec={useAvccVideo ? "avcc" : "mjpeg"}
                 onAvccError={() => dispatchAvccFallback("error")}
                 subscribeFrame={useAvccVideo ? undefined : mjpeg.subscribeFrame}
+                streamStats={useAvccVideo ? undefined : mjpeg.stats}
                 streamFrame={useAvccVideo ? undefined : mjpeg.frame}
                 streamConfig={activeStreamConfig}
                 enableDigitalCrown={deviceType === "watch"}

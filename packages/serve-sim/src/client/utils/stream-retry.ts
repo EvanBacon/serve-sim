@@ -5,8 +5,11 @@
  * Every failure is surfaced with a reason instead of silently retrying:
  * a non-2xx response carries the server's JSON `{error, reason, stage, details}`
  * (the 3D stream's 503), a rejected fetch is the old ERR_EMPTY_RESPONSE, and a
- * body that ends is an interrupted stream.
+ * body that ends is an interrupted stream. With `readIdleMs`, a connection that
+ * stays open but delivers no bytes for that long is cancelled and retried too.
  */
+import { noteStreamChunk, type StreamReadStats } from "./stream-stale-diagnostics";
+
 export type StreamError = {
   /** HTTP status, or 0 when there was no response. */
   status: number;
@@ -20,6 +23,46 @@ export type StreamError = {
 
 const STREAM_RETRY_BASE_MS = 500;
 const STREAM_RETRY_MAX_MS = 10_000;
+
+/**
+ * Read-idle window for the preview's MJPEG and H.264 streams (#103). On a
+ * static screen native capture still re-emits the current frame every ~200 ms
+ * (`FrameCapture.idleInterval`), and the MJPEG endpoint also replays its last
+ * frame after 1 s (`MJPEG_IDLE_REPLAY_MS`), so a healthy stream never goes
+ * more than ~2 s without bytes. 5 s is well clear of that plus jitter, and
+ * still recovers a silent-but-open connection (half-dead socket, stuck proxy)
+ * in seconds. Not for the Duo 3D stream: it renders on change and can
+ * legitimately be silent.
+ */
+export const STREAM_READ_IDLE_MS = 5_000;
+
+/**
+ * `StreamError.error` for a connection cancelled by the read-idle window. It is
+ * a reconnect already in progress, so the status pill shows "connecting" for
+ * it rather than an error.
+ */
+export const STREAM_IDLE_ERROR = "stream_idle";
+
+/**
+ * Cancels `reader` once `ms` pass without `arm()` (call it per non-empty
+ * chunk). Cancelling resolves the pending read as done and aborts the
+ * underlying fetch, so the caller's retry opens a fresh connection. `clear()`
+ * when the read loop exits. A no-op when `ms` is unset or 0.
+ */
+export function readIdleCanceller(reader: ReadableStreamDefaultReader<Uint8Array>, ms: number | undefined) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const state = {
+    idle: false,
+    arm() {
+      if (!ms) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => { state.idle = true; void reader.cancel().catch(() => {}); }, ms);
+    },
+    clear() { clearTimeout(timer); },
+  };
+  state.arm();
+  return state;
+}
 
 /** 500 ms, 1 s, 2 s, 4 s, 8 s, then 10 s. `attempt` counts consecutive failures from 1. */
 export function streamRetryDelay(attempt: number, base = STREAM_RETRY_BASE_MS, max = STREAM_RETRY_MAX_MS): number {
@@ -62,7 +105,12 @@ export async function runStreamWithRetry(options: {
   onClose?: () => void;
   fetch?: typeof fetch;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** Read-side counters for the stale-stream warning; updated in place. */
+  stats?: StreamReadStats;
+  /** Cancel and retry a connection that delivers no bytes for this long. Off when unset. */
+  readIdleMs?: number;
 }): Promise<void> {
+  const stats = options.stats;
   const doFetch = options.fetch ?? fetch;
   const sleep = options.sleep ?? abortableSleep;
   let failures = 0;
@@ -78,12 +126,17 @@ export async function runStreamWithRetry(options: {
       } else {
         const push = options.connect();
         const reader = res.body.getReader();
+        if (stats) stats.connections++;
         let ended = false;
+        const idle = readIdleCanceller(reader, options.readIdleMs);
         try {
           while (true) {
-            const { done, value } = await reader.read();
+            if (stats) stats.readPending = true;
+            const { done, value } = await reader.read().finally(() => { if (stats) stats.readPending = false; });
             if (done) { ended = true; break; }
             if (!value?.length) continue;
+            idle.arm();
+            noteStreamChunk(stats, value.length);
             if (!opened) {
               opened = true;
               failures = 0;
@@ -92,11 +145,14 @@ export async function runStreamWithRetry(options: {
             push(value);
           }
         } finally {
+          idle.clear();
           // A throwing parser (or read) leaves the body open; release it
           // before retrying so connections don't pile up.
           if (!ended) await reader.cancel().catch(() => {});
         }
-        error = { status: res.status, error: "stream_ended", reason: "The server closed the stream" };
+        error = idle.idle
+          ? { status: 0, error: STREAM_IDLE_ERROR, reason: `No stream data for ${options.readIdleMs} ms` }
+          : { status: res.status, error: "stream_ended", reason: "The server closed the stream" };
       }
     } catch (cause) {
       if (options.signal.aborted) break;
