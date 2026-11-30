@@ -365,6 +365,34 @@ describe("requireTokenOnLoopback (tunnel / public-origin)", () => {
   test("loopback with the bearer token is allowed", async () => {
     expect((await send(pub.port, "/api", { headers: bearer })).status).toBe(200);
   });
+
+  test("loopback POST /exec with the exec token still works", async () => {
+    const r = await send(pub.port, "/exec", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${EXEC_TOKEN}`,
+        Origin: `http://127.0.0.1:${pub.port}`,
+      },
+      body: JSON.stringify({ command: "echo tunnel-exec-ok" }),
+    });
+    expect(r.status).toBe(200);
+    expect(JSON.parse(r.body).stdout.trim()).toBe("tunnel-exec-ok");
+  });
+
+  test("a proxied POST /exec is still refused even with the exec token", async () => {
+    const r = await send(pub.port, "/exec", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${EXEC_TOKEN}`,
+        Origin: `http://127.0.0.1:${pub.port}`,
+        ...PROXY,
+      },
+      body: JSON.stringify({ command: "echo should-not-run" }),
+    });
+    expect(r.status).toBe(401);
+  });
 });
 
 describe("exec token is never handed to remote callers", () => {

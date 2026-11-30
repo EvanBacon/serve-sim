@@ -1776,12 +1776,22 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
         const access = remoteAccess(req, authToken);
         if (!access.ok) {
           const method = (req.method ?? "GET").toUpperCase();
-          if (access.status === 401 && (method === "GET" || method === "HEAD") && pagePath(pathname)) {
-            sendAuthBootstrap(res);
-          } else {
-            sendAccessDenied(res, access);
+          // Local `serve-sim exec` presents only the exec token, not the
+          // preview auth token. Let a trusted-loopback POST /exec reach the
+          // handler, which still checks origin, content-type, and execToken.
+          // Proxied / remote callers never get this exemption.
+          const isLocalExec =
+            trustedLoopback &&
+            method === "POST" &&
+            (pathname === `${base}/exec` || pathname === `${base}/exec/`);
+          if (!isLocalExec) {
+            if (access.status === 401 && (method === "GET" || method === "HEAD") && pagePath(pathname)) {
+              sendAuthBootstrap(res);
+            } else {
+              sendAccessDenied(res, access);
+            }
+            return;
           }
-          return;
         }
       }
       // State-changing requests from a browser must come from this origin.
