@@ -1478,6 +1478,16 @@ export interface SimMiddlewareOptions {
    */
   authToken?: string;
   /**
+   * When true, owned preview routes require the auth token even from a
+   * trusted loopback client. `--tunnel` / `--public-origin` set this: a
+   * reverse proxy can connect over loopback, send a loopback `Host`, and
+   * omit forwarding headers, which would otherwise skip the token check.
+   * Local preview still works through the printed `#token=` viewer URL.
+   * Default false, so a LAN `--auth-token` server stays token-free on
+   * localhost.
+   */
+  requireTokenOnLoopback?: boolean;
+  /**
    * Pin the preview stream codec. `"mjpeg"` forces the software JPEG path for
    * hosts whose hardware can't encode H.264 (e.g. VMs without the high/low-
    * latency H.264 profiles); `"auto"`/undefined lets the browser pick H.264.
@@ -1689,22 +1699,24 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     },
   });
 
+  // Standalone serve-sim records every target in state and sets
+  // `options.device` to the first one; allow any recorded device. Embedded
+  // middleware with an explicit pin stays pinned to that simulator.
+  const deviceIsServed = options?.servesDevice ?? (async (udid: string) => {
+    if (base !== "" && options?.device && options.device !== udid) return false;
+    return selectServeSimState(await readServeSimStates(), udid) !== null;
+  });
+
   const handleOpenUrlRequest = createOpenUrlRoute({
     simctlArgs: simctlArguments,
     run: options?.openUrlRunner,
-    servesDevice: options?.servesDevice ?? (async (udid) => {
-      if (options?.device && options.device !== udid) return false;
-      return selectServeSimState(await readServeSimStates(), udid) !== null;
-    }),
+    servesDevice: deviceIsServed,
   });
 
   // Unicode text → guest pasteboard via CoreDevice, verified by readback.
   const handlePasteboardRequest = createPasteboardRoute({
     run: options?.pasteboardRunner,
-    servesDevice: options?.servesDevice ?? (async (udid) => {
-      if (options?.device && options.device !== udid) return false;
-      return selectServeSimState(await readServeSimStates(), udid) !== null;
-    }),
+    servesDevice: deviceIsServed,
   });
 
   // Simulator-settings requests run in-process (just the underlying simctl /
@@ -1757,16 +1769,29 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
         handleAuthExchange(req, res);
         return;
       }
-      if (!trustedLoopback) {
+      // Tunnel / public-origin mode requires the token even on loopback:
+      // a proxy can present a loopback peer, a loopback Host, and no
+      // forwarding headers, which `isTrustedLoopback` would otherwise accept.
+      if (!trustedLoopback || options?.requireTokenOnLoopback) {
         const access = remoteAccess(req, authToken);
         if (!access.ok) {
           const method = (req.method ?? "GET").toUpperCase();
-          if (access.status === 401 && (method === "GET" || method === "HEAD") && pagePath(pathname)) {
-            sendAuthBootstrap(res);
-          } else {
-            sendAccessDenied(res, access);
+          // Local `serve-sim exec` presents only the exec token, not the
+          // preview auth token. Let a trusted-loopback POST /exec reach the
+          // handler, which still checks origin, content-type, and execToken.
+          // Proxied / remote callers never get this exemption.
+          const isLocalExec =
+            trustedLoopback &&
+            method === "POST" &&
+            (pathname === `${base}/exec` || pathname === `${base}/exec/`);
+          if (!isLocalExec) {
+            if (access.status === 401 && (method === "GET" || method === "HEAD") && pagePath(pathname)) {
+              sendAuthBootstrap(res);
+            } else {
+              sendAccessDenied(res, access);
+            }
+            return;
           }
-          return;
         }
       }
       // State-changing requests from a browser must come from this origin.
@@ -2708,7 +2733,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     const rawUrl = req.url ?? "";
     const pathname = requestPathname(rawUrl);
     if (ownsPath(pathname)) {
-      if (!isTrustedLoopback(req)) {
+      if (!isTrustedLoopback(req) || options?.requireTokenOnLoopback) {
         const access = remoteAccess(req, authToken);
         if (!access.ok) {
           rejectUpgrade(socket, access.status, access.message);

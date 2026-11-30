@@ -10,6 +10,7 @@ import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "child_
 import { randomBytes } from "crypto";
 import { accessSync, constants as fsConstants, statSync } from "fs";
 import { delimiter, join } from "path";
+import { shellQuote } from "./shell-quote";
 
 export const CLOUDFLARED_INSTALL_HINT =
   "cloudflared is not installed (or not on PATH). Install it with `brew install cloudflared` " +
@@ -204,12 +205,12 @@ export function formatTunnelBanner(info: { localUrl: string; publicOrigin: strin
     "",
     `  - Local:   ${localUrl}`,
     `  - Public:  ${publicOrigin}${info.quick ? " \x1b[2m(quick tunnel; can take a few seconds to resolve)\x1b[0m" : ""}`,
-    `  - Viewer:  ${publicOrigin}/#token=${token}`,
+    `  - Viewer:  ${publicOrigin}/#token=${encodeURIComponent(token)}`,
     `  - Token:   ${token}${info.generated ? " \x1b[2m(new each run; pass --auth-token to pin one)\x1b[0m" : ""}`,
     "",
     "  On the agent machine (Linux works too):",
     "",
-    `    export SERVE_SIM_AUTH_TOKEN=${token}`,
+    `    export SERVE_SIM_AUTH_TOKEN=${shellQuote(token)}`,
     `    serve-sim connect ${publicOrigin}`,
     "    serve-sim tap 0.5 0.5",
     "",
