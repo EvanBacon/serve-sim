@@ -326,6 +326,75 @@ describe("request trust classification", () => {
   });
 });
 
+describe("requireTokenOnLoopback (tunnel / public-origin)", () => {
+  let pub: { server: Server; port: number };
+  beforeAll(async () => {
+    const middleware = simMiddleware({
+      basePath: "/",
+      execToken: EXEC_TOKEN,
+      allowExec: true,
+      device: DEVICE,
+      authToken: AUTH_TOKEN,
+      requireTokenOnLoopback: true,
+    });
+    const server = createServer((req, res) => {
+      middleware(req, res, async () => {
+        if (!res.headersSent) res.statusCode = 404;
+        res.end("Not found");
+      });
+    });
+    server.on("upgrade", (req, socket, head) => middleware.handleUpgrade(req, socket as Socket, head));
+    pub = await new Promise((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve({ server, port: (server.address() as AddressInfo).port }));
+    });
+  });
+  afterAll(() => closeServer(pub?.server));
+
+  test("loopback without the token is 401, even with a loopback Host and no forwarding headers", async () => {
+    const bare = await send(pub.port, "/api");
+    expect(bare.status).toBe(401);
+    const html = await send(pub.port, "/");
+    // GET of the page still serves the token bootstrap (HTTP 401 + HTML), not the preview.
+    expect(html.status).toBe(401);
+    expect(String(html.headers["content-type"])).toContain("text/html");
+    expect(html.body).toContain("location.hash");
+    expect(html.body).not.toContain(AUTH_TOKEN);
+    expect(html.body).not.toContain(EXEC_TOKEN);
+  });
+
+  test("loopback with the bearer token is allowed", async () => {
+    expect((await send(pub.port, "/api", { headers: bearer })).status).toBe(200);
+  });
+
+  test("loopback POST /exec with the exec token still works", async () => {
+    const r = await send(pub.port, "/exec", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${EXEC_TOKEN}`,
+        Origin: `http://127.0.0.1:${pub.port}`,
+      },
+      body: JSON.stringify({ command: "echo tunnel-exec-ok" }),
+    });
+    expect(r.status).toBe(200);
+    expect(JSON.parse(r.body).stdout.trim()).toBe("tunnel-exec-ok");
+  });
+
+  test("a proxied POST /exec is still refused even with the exec token", async () => {
+    const r = await send(pub.port, "/exec", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${EXEC_TOKEN}`,
+        Origin: `http://127.0.0.1:${pub.port}`,
+        ...PROXY,
+      },
+      body: JSON.stringify({ command: "echo should-not-run" }),
+    });
+    expect(r.status).toBe(401);
+  });
+});
+
 describe("exec token is never handed to remote callers", () => {
   test("loopback preview HTML never carries the exec token", async () => {
     const r = await send(withToken.port, "/");

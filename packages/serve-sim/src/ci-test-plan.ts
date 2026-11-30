@@ -58,6 +58,69 @@ export function needsDarwinE2E(changedFiles: string[]): boolean {
   return changedFiles.some((file) => !isDarwinSkipPath(file));
 }
 
+/**
+ * One-line summary of `udid` from `simctl list devices -j` output, logged by
+ * the CI runner when a reboot step fails so the log shows the real state.
+ */
+export function describeSimulatorState(listJson: string, udid: string): string {
+  const found = findSimulator(listJson, udid);
+  if (found === "unparseable") {
+    return `${udid} state unknown (unparseable simctl list output: ${listJson.slice(0, 200).trim()})`;
+  }
+  if (!found) return `${udid} not listed by simctl`;
+  return `${udid} state=${found.device.state} isAvailable=${found.device.isAvailable} runtime=${found.runtime}`;
+}
+
+/**
+ * One log line for a finished e2e attempt: its time and the runner's running
+ * total against the job budget, so a job that times out shows where its
+ * minutes went. A warning annotation once the total passes 80% of the budget.
+ */
+export function elapsedLine(label: string, fileMs: number, totalMs: number, budgetMs: number): string {
+  const totalSeconds = Math.round(totalMs / 1000);
+  const total = `${Math.floor(totalSeconds / 60)}m${String(totalSeconds % 60).padStart(2, "0")}s`;
+  const percent = Math.round((totalMs / budgetMs) * 100);
+  const level = percent >= 80 ? "warning" : "notice";
+  return `::${level} title=sim e2e timing::${label} took ${(fileMs / 1000).toFixed(1)}s; ` +
+    `runner total ${total} of the ${Math.round(budgetMs / 60_000)}m job budget (${percent}%)`;
+}
+
+/**
+ * What the CI runner does after `simctl bootstatus` during a reboot. On the
+ * macOS runner (Xcode 27, iOS 26.4) bootstatus can hang until its timeout
+ * kills it even though `simctl list` already says Booted. Then a readiness
+ * probe decides instead of skipping the retry. Anything not Booted fails.
+ */
+export function bootstatusOutcome(
+  status: number | null,
+  listJson: string | undefined,
+  udid: string,
+): "ready" | "probe" | "fail" {
+  if (status === 0) return "ready";
+  if (listJson === undefined) return "fail";
+  const found = findSimulator(listJson, udid);
+  return found && found !== "unparseable" && found.device.state === "Booted" ? "probe" : "fail";
+}
+
+type ListedSimulator = { udid?: string; state?: string; isAvailable?: boolean };
+
+function findSimulator(
+  listJson: string,
+  udid: string,
+): { runtime: string; device: ListedSimulator } | "unparseable" | undefined {
+  let devices: Record<string, ListedSimulator[]>;
+  try {
+    devices = (JSON.parse(listJson) as { devices: typeof devices }).devices ?? {};
+  } catch {
+    return "unparseable";
+  }
+  for (const [runtime, list] of Object.entries(devices)) {
+    const device = Array.isArray(list) ? list.find((d) => d?.udid === udid) : undefined;
+    if (device) return { runtime, device };
+  }
+  return undefined;
+}
+
 function normalizeRepoPath(file: string): string {
   return file.replaceAll("\\", "/").replace(/^\.\//, "");
 }
