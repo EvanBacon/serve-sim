@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { shellQuote } from "../shell-quote";
 import type { ChildProcess } from "child_process";
 import { EventEmitter } from "events";
 import { PassThrough } from "stream";
@@ -204,7 +205,7 @@ describe("tunnelOnListening + banner", () => {
     const text = out.join("\n");
     expect(text).toContain("http://localhost:3412");
     expect(text).toContain("https://sim.example.com/#token=tok_123");
-    expect(text).toContain("export SERVE_SIM_AUTH_TOKEN=tok_123");
+    expect(text).toContain("export SERVE_SIM_AUTH_TOKEN='tok_123'");
     expect(text).toContain("serve-sim connect https://sim.example.com");
     expect(text).not.toContain("?token=");
   });
@@ -230,6 +231,21 @@ describe("tunnelOnListening + banner", () => {
   test("formatTunnelBanner puts the token in the fragment only", () => {
     const text = formatTunnelBanner({ localUrl: "http://localhost:1", publicOrigin: "https://o.example", token: "T", generated: false, quick: false });
     expect(text).toContain("https://o.example/#token=T");
+    expect(text).toContain("export SERVE_SIM_AUTH_TOKEN='T'");
+    expect(text).not.toMatch(/\?token=/);
+  });
+
+  test("the viewer fragment is encoded and the export assignment is shell-quoted", () => {
+    const text = formatTunnelBanner({
+      localUrl: "http://localhost:1",
+      publicOrigin: "https://o.example",
+      token: "a&b$'c",
+      generated: false,
+      quick: false,
+    });
+    expect(text).toContain("https://o.example/#token=" + encodeURIComponent("a&b$'c"));
+    expect(text).toContain(`export SERVE_SIM_AUTH_TOKEN=${shellQuote("a&b$'c")}`);
+    expect(text).not.toContain("#token=a&");
     expect(text).not.toMatch(/\?token=/);
   });
 });

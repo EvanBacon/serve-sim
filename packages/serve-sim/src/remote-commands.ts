@@ -152,15 +152,30 @@ export async function screenshotCommand(target: HttpTarget, opts: ScreenshotOpti
     io.err(`serve-sim screenshot failed (HTTP ${res.status}): ${body?.message ?? body?.error ?? "unknown error"}${hint}`);
     return 1;
   }
-  const bytes = new Uint8Array(await res.arrayBuffer());
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(await res.arrayBuffer());
+  } catch (err) {
+    io.err(`Failed to read the screenshot: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
   if (opts.toStdout && !opts.file) {
     (opts.writeStdout ?? ((b) => process.stdout.write(b)))(bytes);
     return 0;
   }
   const file = opts.file ?? defaultScreenshotName(format);
-  const fd = openSync(file, "w");
+  let fd: number;
+  try {
+    fd = openSync(file, "w");
+  } catch (err) {
+    io.err(`Failed to write ${file}: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
   try {
     writeSync(fd, bytes);
+  } catch (err) {
+    io.err(`Failed to write ${file}: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
   } finally {
     closeSync(fd);
   }

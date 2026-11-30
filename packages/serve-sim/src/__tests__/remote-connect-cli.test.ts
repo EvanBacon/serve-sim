@@ -6,6 +6,8 @@ import type { AddressInfo } from "net";
 import { tmpdir } from "os";
 import { join } from "path";
 import { WebSocketServer } from "ws";
+import { screenshotCommand } from "../remote-commands";
+import { join as pathJoin } from "path";
 
 // `serve-sim connect` / `disconnect` and the remote-capable `screenshot` /
 // `open` commands, against fake preview servers. No simulator needed.
@@ -188,6 +190,37 @@ describe("serve-sim connect / disconnect", () => {
     const piped = await runCli(["screenshot", "-"], { SERVE_SIM_AUTH_TOKEN: TOKEN });
     expect(piped.stdout.equals(JPEG)).toBe(true);
   }, 30_000);
+
+  test("screenshot reports a body-read failure instead of rejecting", async () => {
+    const errs: string[] = [];
+    const fetchFn = (async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => { throw new Error("aborted"); },
+    })) as unknown as typeof fetch;
+    const code = await screenshotCommand(
+      { device: "DEVICE-A", url: "http://127.0.0.1:1", headers: { Authorization: `Bearer ${TOKEN}` } },
+      { file: "shot.jpg", fetch: fetchFn, io: { out: () => {}, err: (l) => errs.push(l) } },
+    );
+    expect(code).toBe(1);
+    expect(errs.join("\n")).toContain("Failed to read the screenshot");
+  });
+
+  test("screenshot reports a file-write failure instead of throwing", async () => {
+    const errs: string[] = [];
+    const fetchFn = (async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => new Uint8Array([0xff, 0xd8]).buffer,
+    })) as unknown as typeof fetch;
+    const missing = pathJoin(tmpdir(), "serve-sim-shot-no-such-dir", "shot.jpg");
+    const code = await screenshotCommand(
+      { device: "DEVICE-A", url: "http://127.0.0.1:1", headers: { Authorization: `Bearer ${TOKEN}` } },
+      { file: missing, fetch: fetchFn, io: { out: () => {}, err: (l) => errs.push(l) } },
+    );
+    expect(code).toBe(1);
+    expect(errs.join("\n")).toContain("Failed to write");
+  });
 
   test("open POSTs the URL with the bearer; a bad URL never leaves the client", async () => {
     a.opens.length = 0;
