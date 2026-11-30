@@ -44,7 +44,8 @@ through `serve-sim` subcommands against a running server:
 - `serve-sim gesture '<json>' [-d udid]` — for drags, swipes, or multi-step
   gestures. Pass the whole touch sequence (`begin` → `move` × N → `end`) as one
   JSON array in a single call; the CLI sends every step in order, waiting each
-  step's `delayMs` (default 16ms). A legacy single `{...}` object is still
+  step's `delayMs` (default 16ms) before the next step; the last step's
+  `delayMs` adds no wait before the CLI returns. A legacy single `{...}` object is still
   accepted. Don't split a touch across calls — the finger stays down between
   them and the held `begin` registers as a long-press. See
   [skills/serve-sim/references/gestures.md](skills/serve-sim/references/gestures.md).
