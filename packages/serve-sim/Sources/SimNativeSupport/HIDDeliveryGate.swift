@@ -59,13 +59,19 @@ public final class HIDDeliveryGate {
         self.reader = BoundedStateReader(timeout: timeout, read: readState)
     }
 
-    public func admit() -> Decision {
+    /// `release` marks a touch-up. On a timed-out read it is still delivered
+    /// to the current client: the guest ignores an up with no down, but a
+    /// dropped up after a delivered down leaves the finger down, so a tap
+    /// became a long-press (and SpringBoard's edit mode) when only the end's
+    /// read stalled (2 of 80 first taps after a fresh boot, iOS 27.2).
+    public func admit(release: Bool = false) -> Decision {
         switch currentState() {
         case .timedOut:
             // A slow read on a still-Booted device is not a trip out of Booted.
             // Rebuilding the client (and resetting the Duo helper) on timeout
             // is reserved for a completed non-Booted read, a state
             // notification, or HIDError 3.
+            if release && !needsReconnect { return .deliver(reconnect: false) }
             if loggedTimeout { return .drop(log: nil) }
             loggedTimeout = true
             return .drop(log: "[hid] Dropping input: simulator state could not be read in time")
