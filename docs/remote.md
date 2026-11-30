@@ -64,7 +64,7 @@ Open the printed `Viewer` URL in a browser, such as the desktop of a cloud agent
 ## Security
 
 - The token is a bearer secret. Anyone who has it can control the simulator (tap, type, open URLs, read the screen). Share it like a password.
-- A quick tunnel is a public HTTPS URL, so the token is the only gate. Every route, stream and WebSocket checks it. Requests without it get `401`.
+- A quick tunnel is a public HTTPS URL, so the token is the only gate. Every route, stream and WebSocket checks it, including requests to `127.0.0.1` while the tunnel is up (a proxy can look like a local client). Use the printed Viewer URL for a local browser. Requests without the token get `401`.
 - `--tunnel` keeps the preview bound to `127.0.0.1`. It is reachable only through the tunnel, not your LAN.
 - The token is never written to the `connect` profile or any other file. Share links put it in the fragment (`#token=`). `?token=` is never accepted, because query strings end up in proxy and server logs.
 - Don't add `--allow-exec` to a tunneled server. The host shell stays loopback-only, but `.ipa` installs (host code execution) get enabled for the preview page.

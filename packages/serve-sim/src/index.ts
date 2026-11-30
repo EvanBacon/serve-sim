@@ -2347,6 +2347,7 @@ async function serve(
   exitOnSimulatorShutdown = false,
   allowExec = false,
   onListening?: (port: number) => Promise<void>,
+  requireTokenOnLoopback = false,
 ) {
   // Boot the target simulators; the preview server streams them in-process
   // (no spawned helper). Sessions are created lazily on the first stream request.
@@ -2374,6 +2375,7 @@ async function serve(
     proxyHelpers: true,
     allowExec,
     execToken,
+    requireTokenOnLoopback,
     // Host RPCs re-run this CLI; never let the middleware guess from argv.
     serveSimBin: selfServeSimBin(),
   });
@@ -2662,6 +2664,10 @@ Remote (another Mac, Linux, a cloud agent; see docs/remote.md):
         console.error("--tunnel runs the preview in the foreground; drop --detach / --no-preview.");
         process.exit(1);
       }
+      if (opts.host !== "127.0.0.1" && opts.host !== "localhost" && opts.host !== "::1") {
+        console.error(`warning: --tunnel binds 127.0.0.1; ignoring --host ${opts.host}.`);
+      }
+      opts.host = "127.0.0.1";
       if (opts.allowExec) {
         console.error("warning: --allow-exec on a tunneled server. The host shell stays loopback-only, but .ipa installs are enabled.");
       }
@@ -2712,6 +2718,7 @@ Remote (another Mac, Linux, a cloud agent; see docs/remote.md):
         !!opts.exitOnSimulatorShutdown,
         !!opts.allowExec,
         onListening,
+        !!(opts.tunnel || opts.publicOrigin !== undefined),
       );
     }
   });
