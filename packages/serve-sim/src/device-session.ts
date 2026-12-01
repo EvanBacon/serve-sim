@@ -213,7 +213,7 @@ const ORIENTATION_BY_NAME: Record<string, number> = {
 /**
  * Per-viewer write bookkeeping surfaced by `/api/diagnostics` (#103): tells a
  * viewer whose socket stopped draining apart from one that is still being
- * written to. Epoch ms; updated in place by `writeAndDrain`, no timers.
+ * written to. Epoch ms; updated in place by `writeAndFlush`, no timers.
  */
 type StreamWriteState = {
   openedAt: number;
@@ -242,17 +242,46 @@ function waitForDrain(res: ServerResponse, state?: StreamWriteState): Promise<vo
   });
 }
 
-async function writeAndDrain(
+/**
+ * Write a native subscription frame and resolve only once Node has handed its
+ * bytes to the OS (the write callback), or the response closes. The addon
+ * overwrites the frame buffer as soon as the frame callback resolves, while
+ * `res.write()` queues chunks by reference and returns true until the 5 MB
+ * highWaterMark, so resolving on `accepted` let the next frame corrupt bytes
+ * a slow viewer had not been sent yet. `write` must pass `flushed` as the
+ * callback of its last `res.write()` (writes complete in order).
+ */
+async function writeAndFlush(
   res: ServerResponse,
-  write: () => boolean,
+  write: (flushed: () => void) => void,
   state?: StreamWriteState,
 ): Promise<boolean> {
   await waitForDrain(res, state);
   if (res.writableEnded || res.destroyed) return false;
 
-  const accepted = write();
-  if (state) state.lastWriteAt = Date.now();
-  if (!accepted || res.writableNeedDrain) await waitForDrain(res, state);
+  await new Promise<void>((resolve, reject) => {
+    const done = () => {
+      res.off("close", done);
+      res.off("error", done);
+      if (state) state.drainWaitSince = null;
+      resolve();
+    };
+    res.once("close", done);
+    res.once("error", done);
+    if (state) {
+      state.lastWriteAt = Date.now();
+      state.drainWaitSince ??= state.lastWriteAt;
+    }
+    try {
+      write(done);
+    } catch (error) {
+      res.off("close", done);
+      res.off("error", done);
+      if (state) state.drainWaitSince = null;
+      reject(error);
+    }
+  });
+  if (res.writableNeedDrain) await waitForDrain(res, state);
   return !res.writableEnded && !res.destroyed;
 }
 
@@ -667,12 +696,14 @@ export class DeviceSession {
     return this.seedJpeg();
   }
 
-  /** Write a multipart JPEG part (header + shared frame + boundary) without copying the JPEG. */
-  private writeMjpegFrame(res: ServerResponse, jpeg: Uint8Array): boolean {
-    const headerAccepted = res.write(mjpegHeader(jpeg.length));
-    const frameAccepted = res.write(jpeg);
-    const trailerAccepted = res.write(MJPEG_TRAILER);
-    return headerAccepted && frameAccepted && trailerAccepted;
+  /**
+   * Write a multipart JPEG part (header + shared frame + boundary) without
+   * copying the JPEG; `flushed` fires once the whole part reached the OS.
+   */
+  private writeMjpegFrame(res: ServerResponse, jpeg: Uint8Array, flushed: () => void): void {
+    res.write(mjpegHeader(jpeg.length));
+    res.write(jpeg);
+    res.write(MJPEG_TRAILER, flushed);
   }
 
   // ── HTTP handlers ────────────────────────────────────────────────────────
@@ -717,8 +748,8 @@ export class DeviceSession {
     res.once("close", () => this.mjpegWriteStates.delete(res));
 
     // The native subscriber reuses its frame buffer after this callback
-    // resolves. Keep the callback pending through HTTP backpressure so the
-    // bytes cannot be mutated before res.write consumes them. CaptureEngine's
+    // resolves. Keep the callback pending until the write callback reports the
+    // bytes reached the OS (see writeAndFlush). CaptureEngine's
     // bufferingNewest(1) policy drops stale frames on the native side while a
     // slow client drains, so this neither interleaves parts nor grows a queue.
     let writeInFlight = false;
@@ -738,7 +769,7 @@ export class DeviceSession {
       if (writeInFlight || res.writableEnded || res.destroyed) return;
       writeInFlight = true;
       try {
-        if (await writeAndDrain(res, () => this.writeMjpegFrame(res, jpeg), writeState)) {
+        if (await writeAndFlush(res, (flushed) => this.writeMjpegFrame(res, jpeg, flushed), writeState)) {
           lastSentAt = Date.now();
           this.noteStreamFrame("mjpeg");
         }
@@ -802,7 +833,8 @@ export class DeviceSession {
 
     const unsubscribe = await this.capture.subscribeAvcc(async (frame) => {
       streaming = true;
-      await writeAndDrain(res, () => res.write(frame.data));
+      // Zero-copy: hold the native buffer until the bytes reach the OS.
+      await writeAndFlush(res, (flushed) => { res.write(frame.data, flushed); });
       this.noteStreamFrame("avcc");
     });
     this.bindSubscription(res, unsubscribe);
