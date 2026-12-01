@@ -235,6 +235,12 @@ describe("tunnelOnListening + banner", () => {
     expect(text).not.toMatch(/\?token=/);
   });
 
+  test("the banner mentions the bitrate cap only when the tunnel default applies", () => {
+    const base = { localUrl: "http://localhost:1", publicOrigin: "https://o.example", token: "T", generated: false, quick: false };
+    expect(formatTunnelBanner({ ...base, tunnelBitrateMbps: 5 })).toContain("  - Bitrate: capped at 5 Mbps for the tunnel (override with --max-bitrate)");
+    expect(formatTunnelBanner(base)).not.toContain("Bitrate:");
+  });
+
   test("the viewer fragment is encoded and the export assignment is shell-quoted", () => {
     const text = formatTunnelBanner({
       localUrl: "http://localhost:1",

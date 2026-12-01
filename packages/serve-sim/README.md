@@ -177,7 +177,8 @@ Options:
                       e.g. on VMs without H.264 encode)
       --max-bitrate <Mbps>
                       Cap the H.264 stream bitrate (default scales with
-                      screen size, 6-30 Mbps). Also read from
+                      screen size, 6-30 Mbps; 5 Mbps with
+                      --tunnel/--public-origin). Also read from
                       SERVE_SIM_MAX_BITRATE
       --device-set <path>
                       Use this CoreSimulator device set instead of Xcode's

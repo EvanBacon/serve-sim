@@ -55,7 +55,7 @@ import {
 } from "./ax-cli";
 import type { AgentSnapshot } from "./ax-refs";
 import { AUTH_TOKEN_ENV, resolveAuthToken } from "./request-trust";
-import { MAX_BITRATE_ENV, applyMaxBitrateOption, parseMaxBitrateMbps } from "./max-bitrate";
+import { MAX_BITRATE_ENV, TUNNEL_DEFAULT_MAX_BITRATE_MBPS, applyMaxBitrateOption, parseMaxBitrateMbps, resolveMaxBitrate } from "./max-bitrate";
 import { shareHost } from "./share-host";
 import {
   MAX_RECORDING_MS,
@@ -2584,7 +2584,7 @@ program
   .option(
     "--max-bitrate <Mbps>",
     "Cap the H.264 stream bitrate in Mbps (default scales with screen size, " +
-      `6-30 Mbps). Also read from ${MAX_BITRATE_ENV}.`,
+      `6-30 Mbps; ${TUNNEL_DEFAULT_MAX_BITRATE_MBPS} Mbps with --tunnel/--public-origin). Also read from ${MAX_BITRATE_ENV}.`,
     (value) => {
       try {
         return parseMaxBitrateMbps(value);
@@ -2639,7 +2639,9 @@ Remote (another Mac, Linux, a cloud agent; see docs/remote.md):
     if (typeof opts.authToken === "string" && opts.authToken.trim() !== "") {
       process.env[AUTH_TOKEN_ENV] = opts.authToken.trim();
     }
-    applyMaxBitrateOption(opts.maxBitrate);
+    const tunneled = !!opts.tunnel || opts.publicOrigin !== undefined;
+    const bitrate = resolveMaxBitrate({ flagMbps: opts.maxBitrate, tunnel: tunneled });
+    if (bitrate.source !== "env") applyMaxBitrateOption(bitrate.mbps);
     if (opts.buffer !== undefined) {
       // Same route as --max-bitrate: the env reaches in-process sessions and a --detach child.
       const value = opts.buffer === true ? "on" : String(opts.buffer);
@@ -2659,7 +2661,7 @@ Remote (another Mac, Linux, a cloud agent; see docs/remote.md):
     }
     const startPort: number | undefined = opts.port;
     let onListening: ((port: number) => Promise<void>) | undefined;
-    if (opts.tunnel || opts.publicOrigin !== undefined) {
+    if (tunneled) {
       if (opts.detach || opts.preview === false) {
         console.error("--tunnel runs the preview in the foreground; drop --detach / --no-preview.");
         process.exit(1);
@@ -2680,6 +2682,7 @@ Remote (another Mac, Linux, a cloud agent; see docs/remote.md):
       }
       const startTunnel = tunnelOnListening(plan, {
         host: opts.host,
+        tunnelBitrateMbps: bitrate.source === "tunnel" ? bitrate.mbps : undefined,
         log: (text) => console.log(text),
         onExit: (handler) => process.on("exit", handler),
         onTunnelLost: (message) => {
@@ -2718,7 +2721,7 @@ Remote (another Mac, Linux, a cloud agent; see docs/remote.md):
         !!opts.exitOnSimulatorShutdown,
         !!opts.allowExec,
         onListening,
-        !!(opts.tunnel || opts.publicOrigin !== undefined),
+        tunneled,
       );
     }
   });

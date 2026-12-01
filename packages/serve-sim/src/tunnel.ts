@@ -199,7 +199,15 @@ function spawnError(err: unknown): Error {
 }
 
 /** The banner `--tunnel` prints once the public origin is known. */
-export function formatTunnelBanner(info: { localUrl: string; publicOrigin: string; token: string; generated: boolean; quick: boolean }): string {
+export function formatTunnelBanner(info: {
+  localUrl: string;
+  publicOrigin: string;
+  token: string;
+  generated: boolean;
+  quick: boolean;
+  /** Set when the tunnel's default bitrate cap applies (no explicit cap). */
+  tunnelBitrateMbps?: number;
+}): string {
   const { localUrl, publicOrigin, token } = info;
   const lines = [
     "",
@@ -207,6 +215,9 @@ export function formatTunnelBanner(info: { localUrl: string; publicOrigin: strin
     `  - Public:  ${publicOrigin}${info.quick ? " \x1b[2m(quick tunnel; can take a few seconds to resolve)\x1b[0m" : ""}`,
     `  - Viewer:  ${publicOrigin}/#token=${encodeURIComponent(token)}`,
     `  - Token:   ${token}${info.generated ? " \x1b[2m(new each run; pass --auth-token to pin one)\x1b[0m" : ""}`,
+    ...(info.tunnelBitrateMbps !== undefined
+      ? [`  - Bitrate: capped at ${info.tunnelBitrateMbps} Mbps for the tunnel (override with --max-bitrate)`]
+      : []),
     "",
     "  On the agent machine (Linux works too):",
     "",
@@ -263,6 +274,7 @@ export function planTunnel(opts: {
  */
 export function tunnelOnListening(plan: TunnelPlan, opts: {
   host: string;
+  tunnelBitrateMbps?: number;
   log: (text: string) => void;
   onExit: (handler: () => void) => void;
   onTunnelLost: (message: string) => void;
@@ -291,6 +303,7 @@ export function tunnelOnListening(plan: TunnelPlan, opts: {
       token: plan.token,
       generated: plan.generated,
       quick: !plan.publicOrigin,
+      tunnelBitrateMbps: opts.tunnelBitrateMbps,
     }));
   };
 }

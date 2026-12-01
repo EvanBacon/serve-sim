@@ -39,3 +39,32 @@ export function maxBitrateFromEnv(
 export function applyMaxBitrateOption(mbps: number | undefined, env: NodeJS.ProcessEnv = process.env): void {
   if (mbps !== undefined) env[MAX_BITRATE_ENV] = String(mbps);
 }
+
+/** Cap `--tunnel` / `--public-origin` apply when no cap was set explicitly. */
+export const TUNNEL_DEFAULT_MAX_BITRATE_MBPS = 5;
+
+/**
+ * Pick the cap for this run: `--max-bitrate`, then a valid SERVE_SIM_MAX_BITRATE,
+ * then the tunnel default. `source` says which one won ("none" = uncapped).
+ * An invalid env value is warned about here only when the tunnel default replaces
+ * it; otherwise it stays in the env and the capture warns when it reads it.
+ */
+export function resolveMaxBitrate(opts: {
+  flagMbps: number | undefined;
+  tunnel: boolean;
+  env?: NodeJS.ProcessEnv;
+  warn?: (message: string) => void;
+}): { mbps: number | undefined; source: "flag" | "env" | "tunnel" | "none" } {
+  if (opts.flagMbps !== undefined) return { mbps: opts.flagMbps, source: "flag" };
+  let invalid: string | undefined;
+  const fromEnv = maxBitrateFromEnv(opts.env ?? process.env, (message) => {
+    invalid = message;
+  });
+  if (fromEnv !== undefined) return { mbps: fromEnv / 1_000_000, source: "env" };
+  if (opts.tunnel && invalid !== undefined) (opts.warn ?? console.warn)(invalid);
+  // Through a Cloudflare tunnel frames queue downstream (cloudflared / edge), so server
+  // backpressure never sees a slow viewer: uncapped 17 Mbps on an 8 Mbps link hit ~28 s
+  // frame age in 60 s; a 4 Mbps cap stayed ~56 ms. Normal UI (~0.3 Mbps) is unaffected.
+  if (opts.tunnel) return { mbps: TUNNEL_DEFAULT_MAX_BITRATE_MBPS, source: "tunnel" };
+  return { mbps: undefined, source: "none" };
+}
