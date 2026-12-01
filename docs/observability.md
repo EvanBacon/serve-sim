@@ -16,6 +16,8 @@
 `helper.uptime_ms`). Clipboard path for #174 follows the same pattern
 (`payload_bytes`, `method`, `verified_readback`, `clipboard.send_ms`).
 
+**Maintenance (2026-12-01):** #103 remains the highest-priority silent failure (infinite Connecting on 0.1.40+). No new repros since last pass. Proposed `stream.stall` + `producer_live` (from existing `streamHealth`) plus omit-on-no-frame for `stream.ttff_ms` continues to be the minimal additive change that makes the hang recordable without new client ingest. Error-repro fields for input (#153, #136) and performance timing spans remain prioritized next. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
+
 **Maintenance (2026-11-30):** #103 remains the highest-priority silent failure (infinite Connecting on 0.1.40+). No new repros since last pass. Proposed `stream.stall` + `producer_live` (from existing `streamHealth`) plus omit-on-no-frame for `stream.ttff_ms` continues to be the minimal additive change that makes the hang recordable without new client ingest. Error-repro fields for input (#153, #136) and performance timing spans remain prioritized next. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
 
 **Maintenance (2026-11-29):** #103 remains the highest-priority silent failure. No new repros since last pass. Proposed `stream.stall` + `producer_live` (from existing `streamHealth`) plus omit-on-no-frame for `stream.ttff_ms` continues to be the minimal additive change that makes the hang recordable without new client ingest. Error-repro fields for input (#153, #136) and performance timing spans remain prioritized next. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
