@@ -215,31 +215,68 @@ describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>
     bootAndWait();
   }, 180_000);
 
+  /** How long after `simctl shutdown` exits its first nack may arrive (event-loop/CLI slop). */
+  const SHUTDOWN_NACK_MARGIN_MS = 2_000;
+  /** Stop polling this long after issuing `simctl shutdown`, even if it never exits. */
+  const SHUTDOWN_WAIT_CAP_MS = 30_000;
+
   test("tap fails with an undelivered error shortly after shutdown, while the server is up", async () => {
-    // A correct drop must nack (not the old 7s fire-and-forget ack). The
-    // CLI wall time on a loaded macos-26 runner can be ~4s during
-    // shutdown even when the injector drops immediately, so the bound is
-    // 6s — still under the old 7s success window, and a hung actor fails
-    // this sooner via "no delivery confirmation" (4s) instead of
-    // "could not deliver".
+    // A correct drop must nack (not the old 7s fire-and-forget ack), and
+    // must do so by the time the device is down. On macos-26 CI `simctl
+    // shutdown` itself takes 6.2-7.3s: the first taps still succeed (device
+    // still Booted), the next blocks on the CoreSimulator lock and nacks
+    // ("simulator is Shutdown") as shutdown finishes, 12-22ms before it
+    // exits. So the bound is measured from shutdown's exit, not its issue:
+    // the first nack must land within SHUTDOWN_NACK_MARGIN_MS of it. A hung
+    // CLI (killed at 8s, or "no delivery confirmation") still fails on the
+    // "could not deliver" check, and a nack long after exit fails the bound.
     expect(tap().status).toBe(0);
 
     const shutdown = spawn("xcrun", simctl("shutdown", udid!), { stdio: "ignore" });
     const issued = Date.now();
-    const shutdownExit = new Promise<number>((r) => shutdown.on("exit", () => r(Date.now())));
-    let failure: { afterMs: number; stderr: string } | undefined;
+    // tap() blocks the event loop (spawnSync), so this stamps when the exit
+    // is first seen after a tap returns: at most one tap's wall time late.
+    let shutdownAt: number | undefined;
+    let shutdownSeenAfterTap: number | undefined;
     const attempts: Array<{ at: number; r: TapResult }> = [];
-    while (Date.now() - issued < 6_000) {
+    const shutdownExit = new Promise<void>((r) => shutdown.on("exit", () => {
+      shutdownAt = Date.now();
+      shutdownSeenAfterTap = attempts.length;
+      r();
+    }));
+    let failure: { afterMs: number; stderr: string } | undefined;
+    while (true) {
       const r = tap();
-      attempts.push({ at: Date.now(), r });
-      if (r.status !== 0) { failure = { afterMs: Date.now() - issued, stderr: withHangContext(r) }; break; }
+      const at = Date.now();
+      attempts.push({ at, r });
+      // Let shutdown's exit handler run before deciding whether to keep polling.
+      await sleep(0);
+      if (r.status !== 0) { failure = { afterMs: at - issued, stderr: withHangContext(r) }; break; }
+      if (shutdownAt != null && Date.now() - shutdownAt > SHUTDOWN_NACK_MARGIN_MS) break;
+      if (Date.now() - issued >= SHUTDOWN_WAIT_CAP_MS) break;
     }
-    const shutdownMs = (await shutdownExit) - issued;
-    const context = () => `simctl shutdown exited at +${shutdownMs}ms\n${timeline(attempts, issued)}\n${serverLog}`;
+    // A nack can land just before shutdown exits; wait for the exit, within the cap.
+    await Promise.race([shutdownExit, sleep(Math.max(0, issued + SHUTDOWN_WAIT_CAP_MS - Date.now()))]);
+    const shutdownMs = shutdownAt == null ? undefined : shutdownAt - issued;
+    const exitLine = shutdownMs == null
+      ? `simctl shutdown had not exited ${Date.now() - issued}ms after issue (cap ${SHUTDOWN_WAIT_CAP_MS}ms)`
+      : `simctl shutdown issued-to-exit ${shutdownMs}ms (exit seen after tap #${shutdownSeenAfterTap})`;
+    const nackLine = failure == null
+      ? "no nack"
+      : `first nack at +${failure.afterMs}ms` +
+        (shutdownMs == null ? "" : `, delta ${failure.afterMs - shutdownMs >= 0 ? "+" : ""}${failure.afterMs - shutdownMs}ms vs exit`) +
+        ` (margin ${SHUTDOWN_NACK_MARGIN_MS}ms)`;
+    const tapLog = timeline(attempts, issued);
+    console.log(`hid e2e shutdown: ${exitLine}; ${nackLine}\n${tapLog}`);
+    const context = () => `${exitLine}; ${nackLine}\n${tapLog}\n${serverLog}`;
 
-    if (!failure) throw new Error(`every tap in the 6s after \`simctl shutdown\` exited 0\n${context()}`);
+    if (!failure) throw new Error(`no tap nacked after \`simctl shutdown\` before polling stopped\n${context()}`);
     expect(failure.stderr, `first undelivered tap at ${failure.afterMs}ms\n${failure.stderr}\n${context()}`).toContain("could not deliver the tap");
-    expect(failure.afterMs, `first undelivered tap at ${failure.afterMs}ms (stderr: ${failure.stderr})\n${context()}`).toBeLessThan(6_000);
+    if (shutdownMs == null) throw new Error(`\`simctl shutdown\` never exited, so the nack bound can't be checked\n${context()}`);
+    expect(
+      failure.afterMs,
+      `first undelivered tap ${failure.afterMs - shutdownMs}ms after \`simctl shutdown\` exited (margin ${SHUTDOWN_NACK_MARGIN_MS}ms; stderr: ${failure.stderr})\n${context()}`,
+    ).toBeLessThanOrEqual(shutdownMs + SHUTDOWN_NACK_MARGIN_MS);
     // The injector refused the tap, so the server was answering.
     expect(failure.stderr).not.toContain(NO_SERVER);
     expect(server!.exitCode).toBeNull();
@@ -248,7 +285,7 @@ describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>
     expect(down.status).not.toBe(0);
     expect(down.stderr, withHangContext(down)).toContain("could not deliver the tap");
     expect(down.stderr).not.toContain(NO_SERVER);
-  }, 60_000);
+  }, 8_000 + SHUTDOWN_WAIT_CAP_MS + 40_000);
 
   test("after simctl boot, input is acked again well before the 30s not-ready limit", async () => {
     // Don't wait for bootstatus: the not-ready window used to refuse every

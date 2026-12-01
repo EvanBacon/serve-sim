@@ -113,6 +113,9 @@ describe("CI workflow factory invariants", () => {
     const runner = readFileSync(join(REPO, "packages/serve-sim/scripts/run-sim-e2e.ts"), "utf-8");
     const reboot = runner.slice(runner.indexOf("function rebootSimulator"), runner.indexOf("for (const file of"));
     expect(reboot).toMatch(/bootstatusOutcome\(bootstatus\.status, listJson, udid\) !== "probe"/);
+    // CI: after the SIGTERM the one `simctl list` failed too, so the probe never ran.
+    expect(reboot).toMatch(/const listJson = listDevicesRetrying\(\)[\s\S]*bootstatusOutcome\(bootstatus\.status, listJson, udid\)/);
+    expect(runner).toMatch(/function listDevicesRetrying\([^)]*\)[^{]*\{[\s\S]*for \([\s\S]*listDevices\([^)]*\)[\s\S]*attempt >= attempts/);
     expect(reboot).toContain("probeReady()");
     expect(reboot).toContain("overriding bootstatus");
     expect(runner).toMatch(/function probeReady[\s\S]*"spawn", udid[\s\S]*timeout: Math\.min\(10_000, Math\.max\(1_000, deadline - Date\.now\(\)\)\)/);
