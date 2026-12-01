@@ -3,9 +3,11 @@ import { spawnSync } from "child_process";
 import { join } from "path";
 import {
   MAX_BITRATE_ENV,
+  TUNNEL_DEFAULT_MAX_BITRATE_MBPS,
   applyMaxBitrateOption,
   maxBitrateFromEnv,
   parseMaxBitrateMbps,
+  resolveMaxBitrate,
 } from "../max-bitrate";
 
 // `--max-bitrate <Mbps>` / SERVE_SIM_MAX_BITRATE cap the resolution-scaled
@@ -54,6 +56,56 @@ describe("applyMaxBitrateOption", () => {
     const env: NodeJS.ProcessEnv = { [MAX_BITRATE_ENV]: "20" };
     applyMaxBitrateOption(undefined, env);
     expect(env[MAX_BITRATE_ENV]).toBe("20");
+  });
+});
+
+describe("resolveMaxBitrate", () => {
+  test("an explicit --max-bitrate wins over env and the tunnel default", () => {
+    expect(resolveMaxBitrate({ flagMbps: 12, tunnel: true, env: { [MAX_BITRATE_ENV]: "3" } })).toEqual({ mbps: 12, source: "flag" });
+  });
+
+  test("SERVE_SIM_MAX_BITRATE counts as explicit and beats the tunnel default", () => {
+    expect(resolveMaxBitrate({ flagMbps: undefined, tunnel: true, env: { [MAX_BITRATE_ENV]: "20" } })).toEqual({ mbps: 20, source: "env" });
+  });
+
+  test("--tunnel / --public-origin cap at 5 Mbps when nothing is set", () => {
+    expect(TUNNEL_DEFAULT_MAX_BITRATE_MBPS).toBe(5);
+    expect(resolveMaxBitrate({ flagMbps: undefined, tunnel: true, env: {} })).toEqual({ mbps: 5, source: "tunnel" });
+  });
+
+  test("an invalid env value doesn't disable the tunnel default, and is warned about", () => {
+    const warnings: string[] = [];
+    const result = resolveMaxBitrate({
+      flagMbps: undefined,
+      tunnel: true,
+      env: { [MAX_BITRATE_ENV]: "fast" },
+      warn: (message) => warnings.push(message),
+    });
+    expect(result).toEqual({ mbps: 5, source: "tunnel" });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toStartWith(`[serve-sim] Ignoring ${MAX_BITRATE_ENV}: Invalid max bitrate 'fast'`);
+  });
+
+  test("without a tunnel an invalid env value is left for the capture to warn about", () => {
+    const warnings: string[] = [];
+    const result = resolveMaxBitrate({
+      flagMbps: undefined,
+      tunnel: false,
+      env: { [MAX_BITRATE_ENV]: "fast" },
+      warn: (message) => warnings.push(message),
+    });
+    expect(result).toEqual({ mbps: undefined, source: "none" });
+    expect(warnings).toEqual([]);
+  });
+
+  test("an explicit --max-bitrate skips env validation warnings", () => {
+    const warnings: string[] = [];
+    resolveMaxBitrate({ flagMbps: 8, tunnel: true, env: { [MAX_BITRATE_ENV]: "fast" }, warn: (m) => warnings.push(m) });
+    expect(warnings).toEqual([]);
+  });
+
+  test("stays uncapped without a tunnel or an explicit cap", () => {
+    expect(resolveMaxBitrate({ flagMbps: undefined, tunnel: false, env: {} })).toEqual({ mbps: undefined, source: "none" });
   });
 });
 
