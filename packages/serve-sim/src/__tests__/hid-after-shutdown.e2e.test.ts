@@ -135,6 +135,34 @@ function bootAndWait(): void {
   );
 }
 
+/** A spawn this fast means the host is launching processes normally again. */
+const SPAWN_READY_MS = 1_500;
+/** Give up waiting and start the clock anyway after this long. */
+const SPAWN_READY_CAP_MS = 90_000;
+
+/**
+ * Wait until a bare `node -e ""` launches and exits within SPAWN_READY_MS.
+ * On the macos-26 runner a simulator boot starves new processes for ~60s:
+ * tap CLIs were killed at 8s before printing their first debug line, while
+ * the server logged nothing and its event loop stalled once for 1.4s (#248).
+ * This only waits on the host; it never touches serve-sim, so it can't hide
+ * a server that refuses or drops input.
+ */
+function waitForSpawnReady(): { waitedMs: number; probes: number; lastMs: number; ready: boolean } {
+  const started = Date.now();
+  let probes = 0;
+  let lastMs = 0;
+  while (true) {
+    const t = Date.now();
+    const r = spawnSync("node", ["-e", ""], { stdio: "ignore", timeout: 10_000 });
+    lastMs = Date.now() - t;
+    probes += 1;
+    if (r.status === 0 && lastMs <= SPAWN_READY_MS) return { waitedMs: Date.now() - started, probes, lastMs, ready: true };
+    if (Date.now() - started >= SPAWN_READY_CAP_MS) return { waitedMs: Date.now() - started, probes, lastMs, ready: false };
+    spawnSync("sleep", ["0.5"]);
+  }
+}
+
 async function tapUntilOk(timeoutMs: number): Promise<TapResult & { timeline: string }> {
   const since = Date.now();
   const deadline = since + timeoutMs;
@@ -239,6 +267,12 @@ describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>
     const bootIssued = Date.now();
     spawnSync("xcrun", simctl("boot", udid!), { stdio: "ignore" });
     const bootReturnedMs = Date.now() - bootIssued;
+    // The 90s budget is for serve-sim, not for a host too starved to start
+    // the tap CLI, so it starts once processes launch normally again.
+    const spawn = waitForSpawnReady();
+    const spawnLine = `spawn-readiness probe ${spawn.ready ? "ready" : `gave up at the ${SPAWN_READY_CAP_MS / 1000}s cap`} ` +
+      `after ${spawn.waitedMs}ms (${spawn.probes} probes, last ${spawn.lastMs}ms)`;
+    console.log(`hid e2e post-boot: ${spawnLine}`);
     let firstOkAt: number | undefined;
     let lastFail = "";
     let lastTap: TapResult | undefined;
@@ -263,7 +297,7 @@ describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>
     }
     if (firstOkAt == null) {
       throw new Error(
-        `no successful tap within 90s of simctl boot (boot returned at +${bootReturnedMs}ms; device now ${deviceState()}; ` +
+        `no successful tap within 90s of spawn readiness (boot returned at +${bootReturnedMs}ms; ${spawnLine}; device now ${deviceState()}; ` +
           `first not-ready log ${notReadyAt == null ? "never" : `at +${notReadyAt - bootIssued}ms`}; guest ${guestBootPhase()})\n` +
           `${lastFail}${lastTap?.hung ? `\n[test] at failure: ${hangContext()}` : ""}\n${timeline(attempts, bootIssued)}\n${serverLog.slice(logAtStart)}`,
       );
@@ -280,7 +314,7 @@ describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>
       ).toBeLessThan(20_000);
     }
     expect(server!.exitCode).toBeNull();
-  }, 150_000);
+  }, 150_000 + SPAWN_READY_CAP_MS);
 
   const LANDS_TIMEOUT_MS = 180_000;
   test("after the same simulator boots again, a tap on the guest lands", async () => {
