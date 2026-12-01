@@ -75,8 +75,8 @@ import { matchDeviceDisplay, screenshotDisplayName } from "../device-displays";
 import {
   avccFallbackReducer,
   initialAvccFallback,
-  AVCC_FRAME_TIMEOUT_MS,
 } from "./avcc-fallback";
+import { useAvccStartupFallback } from "./hooks/use-avcc-startup-fallback";
 import { fileExtension } from "./utils/drop";
 import { hostAction, noHostShell, openHostEventStream } from "./utils/exec";
 import { hidUsageForCode } from "./utils/hid";
@@ -584,14 +584,13 @@ function AppWithConfig({
     if (useAvccVideo && streaming) dispatchAvccFallback("frame");
   }, [useAvccVideo, streaming]);
   // One-shot startup window; on expiry fall back unless a frame already landed.
-  useEffect(() => {
-    if (!useAvccVideo) return;
-    const timer = setTimeout(
-      () => dispatchAvccFallback("timeout"),
-      AVCC_FRAME_TIMEOUT_MS,
-    );
-    return () => clearTimeout(timer);
-  }, [useAvccVideo, config.streamUrl]);
+  // Local pages only: through a tunnel/proxy AVCC keeps retrying instead.
+  useAvccStartupFallback({
+    active: useAvccVideo,
+    streamUrl: config.streamUrl,
+    pageHostname: window.location.hostname,
+    dispatch: dispatchAvccFallback,
+  });
   const [duoProjection, setDuoProjection] = useState<DuoProjection | null>(null);
   const [liveStreamConfig, setLiveStreamConfig] = useState<StreamConfig | null>(null);
   // Screen config now arrives over the input WebSocket (pushed by the helper on
