@@ -26,15 +26,18 @@ export interface UseAvccStreamOptions {
    * Called when the WebCodecs decoder itself fails fatally (a `VideoDecoder`
    * `error` event or a `configure()` throw) — as opposed to a network/stream
    * hiccup. A hardware decoder that fails before producing any frame (no
-   * hardware H.264 decoder on the machine) is first retried once in software;
-   * only if that fails too, or a decoder fails after it was already decoding,
-   * is this called. When provided it *replaces* {@link onError} for these failures: the
-   * consumer is expected to downgrade to MJPEG (H.264 decode is no longer
-   * viable — e.g. a screen recorder starving VideoToolbox mid-stream), so the
-   * failure is recovered from rather than surfaced as a user-facing error.
+   * hardware H.264 decoder on the machine) is first retried once with the
+   * preference relaxed to `"no-preference"` (the browser may pick software or
+   * hardware again); if that retry fails too, or a decoder fails after it was
+   * already decoding, this is called. When provided it *replaces*
+   * {@link onError} for these failures: the consumer is expected to downgrade
+   * to MJPEG (H.264 decode is no longer viable — e.g. a screen recorder
+   * starving VideoToolbox mid-stream), so the failure is recovered from rather
+   * than surfaced as a user-facing error.
    * Note a hardware decoder starved *before* its first frame (recorder already
    * running when the viewer opens) looks the same as having no hardware
-   * decoder, so it gets the software retry rather than going straight to MJPEG.
+   * decoder, so it gets the `"no-preference"` retry rather than going straight
+   * to MJPEG.
    */
   onDecoderError?: () => void;
   /** Read-side counters for the stale-stream warning; updated in place. */
@@ -48,8 +51,8 @@ const RETRY_DELAY_MS = 1000;
  * page before that attempt falls back to the GET. Separate from (and much
  * shorter than) the read-idle window so a host whose upgrade hangs — e.g. an
  * embedded mount whose server has its own `upgrade` listener — still gets the
- * GET's seed well inside the 4 s AVCC startup window (`AVCC_FRAME_TIMEOUT_MS`),
- * which only applies on loopback pages.
+ * GET's seed inside the loopback AVCC startup window (this timeout plus
+ * `AVCC_FRAME_TIMEOUT_MS`, so the GET still gets the full 4 s).
  */
 export const AVCC_WS_HANDSHAKE_TIMEOUT_MS = 1500;
 
@@ -69,10 +72,12 @@ export function avccWsHandshakeTimeoutMs(pageHostname: string): number {
 }
 
 /**
- * Consecutive WebSocket attempts that fail before opening *while the GET then
- * answers* (the host is up but has no working WebSocket route) after which the
- * hook stops trying the WebSocket and uses the GET for the rest of its life.
- * An attempt where the GET fails too is an outage and doesn't count.
+ * WebSocket attempts that deliver no message (the upgrade fails, hangs, or
+ * opens and stays silent) *while the GET then answers* (the host is up but has
+ * no working WebSocket route) after which the hook stops trying the WebSocket
+ * and uses the GET for the rest of its life. A WebSocket that delivers a
+ * message resets the count; an attempt where the GET fails too is an outage
+ * and neither counts nor resets it.
  */
 export const AVCC_WS_MAX_PREOPEN_FAILURES = 2;
 
@@ -131,16 +136,22 @@ export function useAvccStream({
     let timestamp = 0;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let decoder: VideoDecoder | null = null;
-    // Consecutive WS attempts that never opened while the GET answered; at the
-    // cap, GET only.
+    // WS attempts that delivered nothing while the GET answered; at the cap,
+    // GET only.
     let wsPreopenFailures = 0;
     // Hardware first; a machine with no hardware H.264 decoder (e.g. Chrome
-    // on Linux) rejects that at configure time, so retry once in software.
+    // on Linux) rejects that at configure time, so retry once with
+    // "no-preference" (the browser picks software or hardware).
     let acceleration: HardwareAcceleration = "prefer-hardware";
     let hardwareDecoded = false;
     // Ends the current connection (WS or GET) so the retry starts fresh.
     let dropConnection: (() => void) | null = null;
     let retryNow = false;
+    // Generation of the current connection attempt, and of the attempt that
+    // last configured `decoder`: an async decoder error from an earlier
+    // connection must not drop the one that replaced it.
+    let connectionId = 0;
+    let decoderConnectionId = -1;
 
     const isLive = () => !stopped && !controller.signal.aborted;
 
@@ -204,9 +215,19 @@ export function useAvccStream({
             acceleration = "no-preference";
             closeDecoder();
             // The failed decoder took the keyframe with it; a fresh connection
-            // opens with its own description + keyframe.
+            // opens with its own description + keyframe. A connection that
+            // didn't configure it (it replaced the one that did) opens with
+            // its own description anyway, so it is left alone.
+            if (decoderConnectionId !== connectionId) return;
             retryNow = true;
             dropConnection?.();
+            return;
+          }
+          // A decoder from a connection that has since been replaced isn't
+          // this session's failure either; the new connection configures its
+          // own decoder from its description.
+          if (decoderConnectionId !== connectionId) {
+            closeDecoder();
             return;
           }
           reportDecodeFailure(`decoder: ${err.message}`);
@@ -228,6 +249,7 @@ export function useAvccStream({
     };
 
     const configureDecoder = (description: Uint8Array) => {
+      decoderConnectionId = connectionId;
       for (;;) {
         if (!decoder || decoder.state === "closed") decoder = makeDecoder();
         try {
@@ -295,13 +317,16 @@ export function useAvccStream({
 
     // WebSocket first: a long GET is buffered by Cloudflare quick tunnels for
     // its first ~30 s (cloudflared#1449); a WebSocket is not. A WS that fails
-    // or doesn't open within the handshake timeout (older helper
-    // without the WS route, a host whose upgrade hangs) falls back to the GET
-    // for that attempt; after AVCC_WS_MAX_PREOPEN_FAILURES in a row where the
-    // GET did answer the hook stays on the GET.
-    const readWebSocket = (wsUrl: string): Promise<"opened" | "failed"> =>
+    // or delivers nothing (older helper without the WS route, a host whose
+    // upgrade hangs or that accepts it and stays silent) falls back to the GET
+    // for that attempt; after AVCC_WS_MAX_PREOPEN_FAILURES such attempts where
+    // the GET did answer the hook stays on the GET.
+    // Resolves "streamed" once any message arrived; a socket that failed, hung
+    // or opened and stayed silent is "failed".
+    const readWebSocket = (wsUrl: string): Promise<"streamed" | "failed"> =>
       new Promise((resolve) => {
-        let opened = false;
+        connectionId++;
+        let received = false;
         let settled = false;
         let idleTimer: ReturnType<typeof setTimeout> | undefined;
         let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -321,7 +346,7 @@ export function useAvccStream({
           controller.signal.removeEventListener("abort", finish);
           if (dropConnection === finish) dropConnection = null;
           try { ws.close(); } catch { /* already closed */ }
-          resolve(opened ? "opened" : "failed");
+          resolve(received ? "streamed" : "failed");
         };
         // Same #103 guard as the fetch path: an open socket that goes silent
         // (native capture re-emits a static screen every ~200 ms) is closed
@@ -340,7 +365,6 @@ export function useAvccStream({
         // `reader.read()`, and a WebSocket has none (messages are pushed).
         ws.onopen = () => {
           if (settled) return;
-          opened = true;
           clearTimeout(handshakeTimer);
           armIdle();
           if (statsRef.current) statsRef.current.connections++;
@@ -349,6 +373,7 @@ export function useAvccStream({
           if (settled || !(event.data instanceof ArrayBuffer)) return;
           const value = new Uint8Array(event.data);
           if (!value.length) return;
+          received = true;
           armIdle();
           noteStreamChunk(statsRef.current, value.length);
           // One envelope per message; the demuxer still validates framing.
@@ -361,6 +386,7 @@ export function useAvccStream({
 
     /** Resolves true when the host answered the GET with a 2xx. */
     const readFetch = async (): Promise<boolean> => {
+      connectionId++;
       let idle: ReturnType<typeof readIdleCanceller> | undefined;
       // Per-connection abort so a software-decoder retry can drop just this one.
       const attempt = new AbortController();
@@ -373,6 +399,11 @@ export function useAvccStream({
           signal: attempt.signal,
         });
         answered = res.ok;
+        if (!answered) {
+          // Don't demux (or wait out) an error body; retry the WebSocket.
+          void res.body?.cancel().catch(() => {});
+          return answered;
+        }
         const reader = res.body?.getReader();
         if (!reader) return answered;
         if (statsRef.current) statsRef.current.connections++;
@@ -412,14 +443,17 @@ export function useAvccStream({
         const wsUrl = wsPreopenFailures < AVCC_WS_MAX_PREOPEN_FAILURES ? avccWebSocketUrl(url) : null;
         if (wsUrl && typeof WebSocket === "function") {
           const result = await readWebSocket(wsUrl);
-          if (result === "opened") {
+          if (result === "streamed") {
             wsPreopenFailures = 0;
             return;
           }
           if (!isLive()) return;
           demuxer.reset();
-          // Only a host that answers the GET but not the upgrade counts toward
-          // the latch; both failing is an outage, and the WS is retried after.
+          // Only a host that answers the GET but streams nothing over the
+          // WebSocket counts toward the latch; both failing is an outage, and
+          // the WS is retried after. A decoder retry that drops this GET still
+          // returns `answered` and counts, which is right: the WS already
+          // failed in this attempt.
           if (await readFetch()) wsPreopenFailures++;
           return;
         }

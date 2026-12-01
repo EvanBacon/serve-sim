@@ -73,20 +73,36 @@ export function avccFallbackReducer(
 export const AVCC_FRAME_TIMEOUT_MS = 4000;
 
 /**
- * Whether the startup {@link AVCC_FRAME_TIMEOUT_MS} may drop to MJPEG. Only for
- * a page served from loopback, where a missing frame means the helper can't
- * serve H.264. Through a tunnel or proxy the first frames can legitimately
- * arrive late (and MJPEG is the worse path there), so a remote page keeps
- * retrying AVCC; it still falls back on a fatal decoder `error` or when the
- * user/server forces MJPEG.
- *
- * Follow-up: this also covers LAN/Tailscale pages, not just tunnels. If a
- * remote helper never sends H.264 and no decoder error fires (e.g. the encoder
- * never produces frames), the viewer stays on "Connecting…". A much longer
- * remote startup timeout (~20–30 s) would restore a safety net there.
+ * How long a Cloudflare quick tunnel can hold back the start of a long GET
+ * response (cloudflared#1449). A remote viewer whose WebSocket attempt failed
+ * lands on the GET and may see nothing for this long.
+ */
+export const TUNNEL_GET_HOLD_MS = 30_000;
+
+/**
+ * Safety-net startup window for a non-loopback page (tunnel, LAN, Tailscale).
+ * The first frames can legitimately arrive late there, so this outlasts the
+ * slowest healthy H.264 start through a tunnel: the remote WebSocket handshake
+ * timeout (5 s), a socket that opens and stays silent for the read-idle window
+ * (5 s), then the GET held for {@link TUNNEL_GET_HOLD_MS} (~30 s), plus margin.
+ * Falling back to MJPEG sooner gains nothing there (MJPEG is a long GET through
+ * the same tunnel). It only drops a viewer that has painted nothing at all
+ * (e.g. a helper that 404s `/stream.avcc`); once a frame lands the reducer
+ * ignores it, so a working stream never falls back.
+ */
+export const AVCC_REMOTE_FRAME_TIMEOUT_MS = 45_000;
+
+/**
+ * Whether the page is served from loopback, where a missing frame means the
+ * helper can't serve H.264. Picks the short loopback startup window
+ * (handshake + {@link AVCC_FRAME_TIMEOUT_MS}) over the remote
+ * {@link AVCC_REMOTE_FRAME_TIMEOUT_MS} safety net (see `avccStartupWindowMs`),
+ * and the WebSocket handshake timeout. A remote page still falls back on a
+ * fatal decoder `error` or when the user/server forces MJPEG.
  */
 export function avccStartupFallbackAllowed(pageHostname: string): boolean {
-  const host = pageHostname.toLowerCase();
+  // `localhost.` (fully qualified) is the same loopback name.
+  const host = pageHostname.toLowerCase().replace(/\.$/, "");
   return host === "localhost"
     || host.endsWith(".localhost")
     || host === "[::1]"

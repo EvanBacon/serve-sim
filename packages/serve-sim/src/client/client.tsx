@@ -584,7 +584,7 @@ function AppWithConfig({
     if (useAvccVideo && streaming) dispatchAvccFallback("frame");
   }, [useAvccVideo, streaming]);
   // One-shot startup window; on expiry fall back unless a frame already landed.
-  // Local pages only: through a tunnel/proxy AVCC keeps retrying instead.
+  // Short on loopback; through a tunnel/proxy a long safety net instead.
   useAvccStartupFallback({
     active: useAvccVideo,
     streamUrl: config.streamUrl,
