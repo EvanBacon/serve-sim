@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "child_process";
-import { existsSync } from "fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
+import { tmpdir } from "os";
 import { join } from "path";
 
 /**
@@ -117,6 +118,30 @@ function timeline(attempts: ReadonlyArray<{ at: number; r: TapResult }>, since: 
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Runs in a sibling process (`process.execPath -e`): spawnSyncs `xcrun
+ * <SIMCTL_ARGS>` and, as soon as it returns, writes its start/exit wall-clock
+ * times to STAMP_PATH (tmp + rename, so a reader never sees a partial file).
+ */
+const SHUTDOWN_STAMPER = `
+const { spawnSync } = require("child_process");
+const { writeFileSync, renameSync } = require("fs");
+const startAt = Date.now();
+const r = spawnSync("xcrun", JSON.parse(process.env.SIMCTL_ARGS), { stdio: "ignore" });
+const exitAt = Date.now();
+const out = process.env.STAMP_PATH;
+try {
+  writeFileSync(out + ".tmp", JSON.stringify({ startAt, exitAt, status: r.error ? String(r.error) : r.status }));
+  renameSync(out + ".tmp", out);
+} catch (e) { console.error("stamp write failed: " + e); process.exit(1); }
+`;
+
+interface ShutdownStamp { startAt: number; exitAt: number; status: number | string | null }
+
+function readShutdownStamp(path: string): ShutdownStamp | undefined {
+  try { return JSON.parse(readFileSync(path, "utf-8")) as ShutdownStamp; } catch { return undefined; }
+}
+
 /** Boot and wait. No `bootstatus -b`: on Xcode 27 it can stay blocked once Booted. */
 function bootAndWait(): void {
   const started = Date.now();
@@ -232,53 +257,86 @@ describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>
     // "could not deliver" check, and a nack long after exit fails the bound.
     expect(tap().status).toBe(0);
 
-    const shutdown = spawn("xcrun", simctl("shutdown", udid!), { stdio: "ignore" });
-    const issued = Date.now();
-    // tap() blocks the event loop (spawnSync), so this stamps when the exit
-    // is first seen after a tap returns: at most one tap's wall time late.
-    let shutdownAt: number | undefined;
-    let shutdownSeenAfterTap: number | undefined;
-    const attempts: Array<{ at: number; r: TapResult }> = [];
-    const shutdownExit = new Promise<void>((r) => shutdown.on("exit", () => {
-      shutdownAt = Date.now();
-      shutdownSeenAfterTap = attempts.length;
-      r();
-    }));
-    let failure: { afterMs: number; stderr: string } | undefined;
-    while (true) {
-      const r = tap();
-      const at = Date.now();
-      attempts.push({ at, r });
-      // Let shutdown's exit handler run before deciding whether to keep polling.
-      await sleep(0);
-      if (r.status !== 0) { failure = { afterMs: at - issued, stderr: withHangContext(r) }; break; }
-      if (shutdownAt != null && Date.now() - shutdownAt > SHUTDOWN_NACK_MARGIN_MS) break;
-      if (Date.now() - issued >= SHUTDOWN_WAIT_CAP_MS) break;
-    }
-    // A nack can land just before shutdown exits; wait for the exit, within the cap.
-    await Promise.race([shutdownExit, sleep(Math.max(0, issued + SHUTDOWN_WAIT_CAP_MS - Date.now()))]);
-    const shutdownMs = shutdownAt == null ? undefined : shutdownAt - issued;
-    const exitLine = shutdownMs == null
-      ? `simctl shutdown had not exited ${Date.now() - issued}ms after issue (cap ${SHUTDOWN_WAIT_CAP_MS}ms)`
-      : `simctl shutdown issued-to-exit ${shutdownMs}ms (exit seen after tap #${shutdownSeenAfterTap})`;
-    const nackLine = failure == null
-      ? "no nack"
-      : `first nack at +${failure.afterMs}ms` +
-        (shutdownMs == null ? "" : `, delta ${failure.afterMs - shutdownMs >= 0 ? "+" : ""}${failure.afterMs - shutdownMs}ms vs exit`) +
-        ` (margin ${SHUTDOWN_NACK_MARGIN_MS}ms)`;
-    const tapLog = timeline(attempts, issued);
-    console.log(`hid e2e shutdown: ${exitLine}; ${nackLine}\n${tapLog}`);
-    const context = () => `${exitLine}; ${nackLine}\n${tapLog}\n${serverLog}`;
+    // Why a sibling process: tap() is spawnSync and blocks this event loop, so
+    // a shutdown.on("exit") handler only runs after the in-flight tap returns.
+    // The nacking tap is usually the one in flight when shutdown exits, so a
+    // handler-stamped exit always lands after the nack and the bound can't
+    // fail. The sibling's event loop is free: it stamps Date.now() (same wall
+    // clock as ours) the moment simctl returns. "Shutdown exits during the
+    // nacking tap, nack ~7s later" (tap at +6.9s, exit +7.0s, nack +14.5s)
+    // must fail the bound below.
+    const stampDir = mkdtempSync(join(tmpdir(), "serve-sim-shutdown-stamp-"));
+    try {
+      const stampPath = join(stampDir, "exit.json");
+      const issued = Date.now();
+      const sibling = spawn(process.execPath, ["-e", SHUTDOWN_STAMPER], {
+        stdio: ["ignore", "ignore", "pipe"],
+        env: { ...process.env, STAMP_PATH: stampPath, SIMCTL_ARGS: JSON.stringify(simctl("shutdown", udid!)) },
+      });
+      let siblingStderr = "";
+      sibling.stderr!.on("data", (d) => { siblingStderr += d; });
+      let siblingExited = false;
+      sibling.on("exit", () => { siblingExited = true; });
 
-    if (!failure) throw new Error(`no tap nacked after \`simctl shutdown\` before polling stopped\n${context()}`);
-    expect(failure.stderr, `first undelivered tap at ${failure.afterMs}ms\n${failure.stderr}\n${context()}`).toContain("could not deliver the tap");
-    if (shutdownMs == null) throw new Error(`\`simctl shutdown\` never exited, so the nack bound can't be checked\n${context()}`);
-    expect(
-      failure.afterMs,
-      `first undelivered tap ${failure.afterMs - shutdownMs}ms after \`simctl shutdown\` exited (margin ${SHUTDOWN_NACK_MARGIN_MS}ms; stderr: ${failure.stderr})\n${context()}`,
-    ).toBeLessThanOrEqual(shutdownMs + SHUTDOWN_NACK_MARGIN_MS);
-    // The injector refused the tap, so the server was answering.
-    expect(failure.stderr).not.toContain(NO_SERVER);
+      const attempts: Array<{ at: number; r: TapResult }> = [];
+      let stamp: ShutdownStamp | undefined;
+      // When this process first saw the stamp, and after which tap. A large
+      // gap from stamp.exitAt is the event-loop delay the stamp avoids.
+      let noticedAt: number | undefined;
+      let noticedAfterTap: number | undefined;
+      const pollStamp = () => {
+        if (stamp) return;
+        stamp = readShutdownStamp(stampPath);
+        if (stamp) { noticedAt = Date.now(); noticedAfterTap = attempts.length; }
+      };
+
+      let failure: { afterMs: number; stderr: string } | undefined;
+      while (true) {
+        const r = tap();
+        const at = Date.now();
+        attempts.push({ at, r });
+        pollStamp();
+        if (r.status !== 0) { failure = { afterMs: at - issued, stderr: withHangContext(r) }; break; }
+        if (stamp && Date.now() - stamp.exitAt > SHUTDOWN_NACK_MARGIN_MS) break;
+        if (Date.now() - issued >= SHUTDOWN_WAIT_CAP_MS) break;
+      }
+      // A nack can land just before shutdown exits; wait for the stamp, within the cap.
+      while (!stamp && Date.now() - issued < SHUTDOWN_WAIT_CAP_MS) {
+        const exitedBefore = siblingExited;
+        await sleep(50);
+        pollStamp();
+        if (exitedBefore && !stamp) break; // sibling died without stamping
+      }
+
+      const shutdownMs = stamp ? stamp.exitAt - issued : undefined;
+      const exitLine = !stamp
+        ? `simctl shutdown exit not stamped ${Date.now() - issued}ms after issue (cap ${SHUTDOWN_WAIT_CAP_MS}ms; ` +
+          `stamper ${siblingExited ? `exited ${sibling.exitCode ?? sibling.signalCode}` : "still running"}` +
+          `${siblingStderr.trim() ? `: ${siblingStderr.trim()}` : ""})`
+        : `simctl shutdown issued-to-stamped-exit ${shutdownMs}ms (status ${stamp.status}; ` +
+          `simctl started +${stamp.startAt - issued}ms; stamp noticed +${noticedAt! - issued}ms, ` +
+          `${noticedAt! - stamp.exitAt}ms after exit, after tap #${noticedAfterTap})`;
+      const nackLine = failure == null
+        ? "no nack"
+        : `first nack at +${failure.afterMs}ms` +
+          (shutdownMs == null ? "" : `, delta ${failure.afterMs - shutdownMs >= 0 ? "+" : ""}${failure.afterMs - shutdownMs}ms vs stamped exit`) +
+          ` (margin ${SHUTDOWN_NACK_MARGIN_MS}ms)`;
+      const tapLog = timeline(attempts, issued);
+      console.log(`hid e2e shutdown: ${exitLine}; ${nackLine}\n${tapLog}`);
+      const context = () => `${exitLine}; ${nackLine}\n${tapLog}\n${serverLog}`;
+
+      if (!failure) throw new Error(`no tap nacked after \`simctl shutdown\` before polling stopped\n${context()}`);
+      expect(failure.stderr, `first undelivered tap at ${failure.afterMs}ms\n${failure.stderr}\n${context()}`).toContain("could not deliver the tap");
+      if (shutdownMs == null) throw new Error(`\`simctl shutdown\` exit was never stamped, so the nack bound can't be checked\n${context()}`);
+      expect(
+        failure.afterMs,
+        `first undelivered tap ${failure.afterMs - shutdownMs}ms after \`simctl shutdown\` exited (margin ${SHUTDOWN_NACK_MARGIN_MS}ms; stderr: ${failure.stderr})\n${context()}`,
+      ).toBeLessThanOrEqual(shutdownMs + SHUTDOWN_NACK_MARGIN_MS);
+      // The injector refused the tap, so the server was answering.
+      expect(failure.stderr).not.toContain(NO_SERVER);
+    } finally {
+      rmSync(stampDir, { recursive: true, force: true });
+    }
     expect(server!.exitCode).toBeNull();
     // It still answers once the device is fully down.
     const down = tap();
