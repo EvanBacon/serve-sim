@@ -117,6 +117,36 @@ function timeline(attempts: ReadonlyArray<{ at: number; r: TapResult }>, since: 
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Each attempt's CLI phase lines (DEBUG=serve-sim:cli: /config, socket open,
+ * ack, close) and its outcome line. A post-boot "success" can be an exit 0
+ * with "no delivery confirmation", so this shows what each exit actually was.
+ */
+function attemptDetails(attempts: ReadonlyArray<{ at: number; r: TapResult }>, since: number): string {
+  const shown = attempts.length > 12 ? attempts.slice(-12) : attempts;
+  return shown.map(({ at, r }) => {
+    const lines = r.stderr.split("\n").map((l) => l.trim()).filter((l) =>
+      /serve-sim:cli|no delivery confirmation|could not deliver|killed after|closed the connection|Failed to connect/.test(l),
+    ).map((l) => l.replace(" serve-sim:cli ", " ").slice(0, 180));
+    return `  attempt ending +${at - since}ms status=${r.status} took=${r.ms}ms\n${lines.map((l) => `    ${l}`).join("\n")}`;
+  }).join("\n");
+}
+
+/**
+ * Prefix each server output line with ms since the server started, as read
+ * here. `tap()` blocks this process in spawnSync, so lines can arrive up to one
+ * tap late; `serve-sim:loop` and CLI debug lines carry their own wall-clock stamps.
+ */
+function stampLines(chunk: string, startedAt: number, atLineStart: { value: boolean }): string {
+  let out = "";
+  for (const ch of chunk) {
+    if (atLineStart.value) { out += `[+${Date.now() - startedAt}ms] `; atLineStart.value = false; }
+    out += ch;
+    if (ch === "\n") atLineStart.value = true;
+  }
+  return out;
+}
+
 /** Boot and wait. No `bootstatus -b`: on Xcode 27 it can stay blocked once Booted. */
 function bootAndWait(): void {
   const started = Date.now();
@@ -154,6 +184,7 @@ async function tapUntilOk(timeoutMs: number): Promise<TapResult & { timeline: st
 describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>"})`, () => {
   let server: ChildProcess | undefined;
   let serverLog = "";
+  let serverStartedAt = Date.now();
 
   beforeAll(async () => {
     bootAndWait();
@@ -162,9 +193,16 @@ describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>
     serverPort = port;
     // Foreground (no --detach): unlike a detached helper it has no
     // --exit-on-simulator-shutdown watcher, so it stays up across the reboot.
-    server = spawn("node", [CLI, udid!, "--port", String(port)], { stdio: ["ignore", "pipe", "pipe"] });
-    server.stdout!.on("data", (d) => { serverLog += d; });
-    server.stderr!.on("data", (d) => { serverLog += d; });
+    // serve-sim:loop logs event-loop stalls, which look like hung tap CLIs on CI.
+    server = spawn("node", [CLI, udid!, "--port", String(port)], {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, DEBUG: [process.env.DEBUG, "serve-sim:loop"].filter(Boolean).join(",") },
+    });
+    serverStartedAt = Date.now();
+    const outLine = { value: true };
+    const errLine = { value: true };
+    server.stdout!.on("data", (d) => { serverLog += stampLines(String(d), serverStartedAt, outLine); });
+    server.stderr!.on("data", (d) => { serverLog += stampLines(String(d), serverStartedAt, errLine); });
     const ready = await tapUntilOk(45_000);
     if (ready.status !== 0) throw new Error(`serve-sim server never accepted a tap: ${ready.stderr}\n${ready.timeline}\n${serverLog}`);
   }, 240_000);
@@ -265,7 +303,9 @@ describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>
       throw new Error(
         `no successful tap within 90s of simctl boot (boot returned at +${bootReturnedMs}ms; device now ${deviceState()}; ` +
           `first not-ready log ${notReadyAt == null ? "never" : `at +${notReadyAt - bootIssued}ms`}; guest ${guestBootPhase()})\n` +
-          `${lastFail}${lastTap?.hung ? `\n[test] at failure: ${hangContext()}` : ""}\n${timeline(attempts, bootIssued)}\n${serverLog.slice(logAtStart)}`,
+          `${lastFail}${lastTap?.hung ? `\n[test] at failure: ${hangContext()}` : ""}\n${timeline(attempts, bootIssued)}\n` +
+          `per-attempt CLI phases:\n${attemptDetails(attempts, bootIssued)}\n` +
+          `server log since boot (+ms since server start as read by the test; boot issued at +${bootIssued - serverStartedAt}ms):\n${serverLog.slice(logAtStart)}`,
       );
     }
     console.log(
@@ -273,6 +313,14 @@ describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>
         `${notReadyAt == null ? "never" : `+${notReadyAt - bootIssued}ms`}, first ok tap +${firstOkAt - bootIssued}ms ` +
         `after ${attempts.length} taps`,
     );
+    // CI passes here at 68-95s against the 90s deadline; local runs take ~2s.
+    // Log what a slow pass looked like so passing runs explain the margin.
+    if (firstOkAt - bootIssued > 20_000) {
+      console.log(
+        `hid e2e post-boot was slow; per-attempt CLI phases:\n${attemptDetails(attempts, bootIssued)}\n` +
+          `server log since boot (+ms since server start as read by the test; boot issued at +${bootIssued - serverStartedAt}ms):\n${serverLog.slice(logAtStart)}`,
+      );
+    }
     if (notReadyAt != null) {
       expect(
         firstOkAt - notReadyAt,

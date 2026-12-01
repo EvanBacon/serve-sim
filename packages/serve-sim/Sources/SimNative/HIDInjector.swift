@@ -240,6 +240,7 @@ actor HIDInjector {
                 flightEpoch = epoch
                 let startedEpoch = epoch
                 let device = self.device
+                let startedAt = Date()
                 DispatchQueue.global(qos: .userInteractive).async { [self] in
                     let result: NSObject?
                     do {
@@ -249,6 +250,12 @@ actor HIDInjector {
                         result = nil
                     }
                     self.condition.lock()
+                    // A send already gave up on this init; say when it actually
+                    // ended, so a slow init can be told apart from a hung one.
+                    // Logged after unlock so a blocked stdout can't hold the lock.
+                    let lateBy = self.timedOutThisFlight && self.flightEpoch == startedEpoch
+                        ? Date().timeIntervalSince(startedAt) : nil
+                    let discarded = self.epoch != startedEpoch
                     // A newer flight owns the flags; a stale completion must not overwrite it.
                     if self.flightEpoch == startedEpoch && self.epoch == startedEpoch {
                         self.client = result
@@ -257,6 +264,12 @@ actor HIDInjector {
                         self.condition.broadcast()
                     }
                     self.condition.unlock()
+                    if let lateBy {
+                        let outcome = result == nil ? "failed"
+                            : discarded ? "finished after the device left Booted; discarded"
+                            : "finished; the next input adopts it"
+                        HIDInjector.logLine("[hid] SimDeviceLegacyHIDClient init \(String(format: "%.2f", lateBy))s after it started: \(outcome)")
+                    }
                 }
             } else if timedOutThisFlight {
                 // An earlier send already waited out this (current) flight; don't

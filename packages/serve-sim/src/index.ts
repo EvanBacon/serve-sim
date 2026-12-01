@@ -40,6 +40,7 @@ import {
 import { permissions } from "./permissions";
 import { setUiOption, uiSettings } from "./ui-settings";
 import { debugCli, debugHelper, debugState } from "./debug";
+import { startEventLoopStallLog } from "./event-loop-stall";
 import type { EventLogEntry } from "./event-log";
 import { formatEventLogLine } from "./event-log-format";
 import {
@@ -1040,6 +1041,9 @@ function sendAckedInput(
 ): Promise<boolean> {
   if (frames.length === 0) return Promise.resolve(true);
   return new Promise<boolean>((resolve, reject) => {
+    // Per-phase timings: on a hung CLI these show whether the socket never
+    // opened, the ack never came, or the close handshake held the process.
+    const started = Date.now();
     const ws = new WebSocket(target.wsUrl, { headers: target.headers });
     ws.binaryType = "arraybuffer";
     const pending = new Set<number>();
@@ -1050,8 +1054,10 @@ function sendAckedInput(
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      debugCli("%s: settled %s after %dms; closing", what, failure ? "undelivered" : delivered ? "delivered" : "unconfirmed", Date.now() - started);
       ws.onclose = null;
       ws.close();
+      ws.once("close", () => debugCli("%s: socket closed after %dms", what, Date.now() - started));
       if (failure) {
         console.error(failure);
         process.exitCode = 1;
@@ -1069,6 +1075,7 @@ function sendAckedInput(
       let reply: { ack?: unknown; ok?: unknown; error?: unknown };
       try { reply = JSON.parse(frame.subarray(1).toString()); } catch { return; }
       if (typeof reply.ack !== "number" || !pending.delete(reply.ack)) return;
+      debugCli("%s: ack %d ok=%s after %dms", what, reply.ack, reply.ok === true, Date.now() - started);
       if (reply.ok !== true) {
         const detail = typeof reply.error === "string" && reply.error.trim() ? reply.error.trim() : undelivered();
         return finish(detail.startsWith("serve-sim") ? detail : `serve-sim: ${detail}`);
@@ -1086,6 +1093,7 @@ function sendAckedInput(
       reject(new Error("WebSocket connection failed"));
     };
     ws.onopen = () => {
+      debugCli("%s: socket open after %dms", what, Date.now() - started);
       let ack = 0;
       const sendNext = (index: number) => {
         if (settled) return;
@@ -1283,7 +1291,9 @@ async function tap(xArg: string, yArg: string, deviceArg?: string, raw?: boolean
     process.exit(1);
   }
   const state = await resolveInputTarget(deviceArg);
+  const orientationStarted = Date.now();
   const orientation = await touchInputOrientation(state, raw);
+  debugCli("tap: /config read in %dms", Date.now() - orientationStarted);
   await sendAckedInput(state, "tap", [
     { tag: 0x03, payload: displayTouchToRaw({ type: "begin", x, y }, orientation) },
     { tag: 0x03, payload: displayTouchToRaw({ type: "end", x, y }, orientation), delayMs: 40 },
@@ -2409,6 +2419,8 @@ async function serve(
     }
     process.exit(1);
   }
+
+  startEventLoopStallLog();
 
   // Record in-process state so the preview/grid enumerate these devices and the
   // CLI input subcommands can reach the same-origin /helper ws.
