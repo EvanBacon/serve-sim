@@ -189,6 +189,93 @@ final class HIDDeliveryGateTests: XCTestCase {
         hold.lock(); stuck = false; hold.broadcast(); hold.unlock()
     }
 
+    /// First tap after a fresh boot on a loaded host (Xcode 27.2 beta,
+    /// iOS 27.2): the state read took ~0ms, but its queue only ran it
+    /// 137-402ms later, so a 100ms budget dropped the whole tap (2/40).
+    /// New input now waits out such a stall; a touch-up keeps its short budget.
+    func testATouchDownWaitsOutAScheduleStalledStateRead() {
+        let gate = HIDDeliveryGate(readState: {
+            Thread.sleep(forTimeInterval: 0.25)
+            return 3
+        }, timeout: HIDDeliveryGate.newInputStateReadTimeout, releaseTimeout: HIDDeliveryGate.stateReadTimeout)
+        let t0 = Date()
+        XCTAssertEqual(gate.admit(), .deliver(reconnect: false))
+        XCTAssertLessThan(Date().timeIntervalSince(t0), HIDDeliveryGate.newInputStateReadTimeout)
+    }
+
+    func testProductionBudgetsCoverObservedStallsAndStayInsideTheAckBound() {
+        // Observed stalls reached 402ms; the CLI waits 4s for an ack.
+        XCTAssertGreaterThanOrEqual(HIDDeliveryGate.newInputStateReadTimeout, 0.5)
+        XCTAssertLessThanOrEqual(HIDDeliveryGate.newInputStateReadTimeout, 1.5)
+        XCTAssertLessThanOrEqual(HIDDeliveryGate.stateReadTimeout, 0.1)
+    }
+
+    /// The previous tap's touch-up gave up on a stalled read; the next
+    /// touch-down joins that read and must not be dropped for it.
+    func testATouchDownAfterALateTouchUpWaitsForTheSameRead() {
+        let hold = NSCondition()
+        var stuck = true
+        let gate = HIDDeliveryGate(readState: {
+            hold.lock()
+            while stuck { hold.wait() }
+            hold.unlock()
+            return 3
+        }, timeout: 2, releaseTimeout: 0.05)
+        XCTAssertEqual(gate.admit(release: true), .deliver(reconnect: false))
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
+            hold.lock(); stuck = false; hold.broadcast(); hold.unlock()
+        }
+        XCTAssertEqual(gate.admit(), .deliver(reconnect: false))
+    }
+
+    func testATouchUpStillOnlyWaitsItsShortBudget() {
+        let hold = NSCondition()
+        var stuck = true
+        let gate = HIDDeliveryGate(readState: {
+            hold.lock()
+            while stuck { hold.wait() }
+            hold.unlock()
+            return 3
+        }, timeout: 2, releaseTimeout: 0.05)
+        let t0 = Date()
+        XCTAssertEqual(gate.admit(release: true), .deliver(reconnect: false))
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 0.5)
+        hold.lock(); stuck = false; hold.broadcast(); hold.unlock()
+    }
+
+    /// The longer budget must not turn a stuck read (`simctl shutdown`
+    /// holding a CoreSimulator lock) into a hang or a delivery: one bounded
+    /// wait and a drop, then later input fails fast on the same read.
+    func testAStuckReadStillDropsNewInputAfterTheLongerBudget() {
+        let hold = NSCondition()
+        var stuck = true
+        let gate = HIDDeliveryGate(readState: {
+            hold.lock()
+            while stuck { hold.wait() }
+            hold.unlock()
+            return 3
+        }, timeout: 0.3, releaseTimeout: 0.05)
+        let t0 = Date()
+        XCTAssertEqual(gate.admit(), .drop(log: "[hid] Dropping input: simulator state could not be read in time"))
+        let waited = Date().timeIntervalSince(t0)
+        XCTAssertGreaterThanOrEqual(waited, 0.25)
+        XCTAssertLessThan(waited, 1)
+        let t1 = Date()
+        XCTAssertEqual(gate.admit(), .drop(log: nil))
+        XCTAssertLessThan(Date().timeIntervalSince(t1), 0.05)
+        hold.lock(); stuck = false; hold.broadcast(); hold.unlock()
+    }
+
+    /// A shut-down simulator still refuses a tap (the CLI exits 1), even
+    /// when its slow state read only completes inside the longer budget.
+    func testASlowReadThatSaysShutdownStillDrops() {
+        let gate = HIDDeliveryGate(readState: {
+            Thread.sleep(forTimeInterval: 0.2)
+            return 1
+        }, timeout: 1, releaseTimeout: 0.05)
+        XCTAssertEqual(gate.admit(), .drop(log: "[hid] Dropping input: simulator is Shutdown (state 1), not Booted"))
+    }
+
     func testIsClientNotReadyIsHIDError2() {
         let domain = "SimulatorKit.SimDeviceLegacyHIDClient.HIDError"
         XCTAssertTrue(HIDDeliveryGate.isClientNotReady(domain: domain, code: 2))

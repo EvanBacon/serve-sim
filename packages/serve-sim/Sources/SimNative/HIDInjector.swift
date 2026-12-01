@@ -146,14 +146,20 @@ actor HIDInjector {
         }
 
 
-        // Read on every admit, with a 100ms cap. The KVC read is usually
-        // cheap, but `simctl shutdown` can hold a CoreSimulator lock for
-        // several seconds (6.3s on macos-26 CI); a synchronous read on this
-        // actor would hang the tap ack that long.
+        // Read on every admit, capped at 1s for new input and 100ms for a
+        // touch-up (sent anyway when late). The KVC read is usually cheap,
+        // but `simctl shutdown` can hold a CoreSimulator lock for several
+        // seconds (6.3s on macos-26 CI); a synchronous read on this actor
+        // would hang the tap ack that long. The longer cap for new input
+        // rides out host scheduling stalls after a fresh boot.
         let readState: () -> Int? = device.responds(to: NSSelectorFromString("state"))
             ? { (device.value(forKey: "state") as? NSNumber)?.intValue }
             : { nil }
-        let gate = HIDDeliveryGate(readState: readState, timeout: HIDDeliveryGate.stateReadTimeout)
+        let gate = HIDDeliveryGate(
+            readState: readState,
+            timeout: HIDDeliveryGate.newInputStateReadTimeout,
+            releaseTimeout: HIDDeliveryGate.stateReadTimeout
+        )
         // Thrown errors here fail setup, as before.
         let firstClient = try Self.makeHIDClient(device: device)
         let duo = duoBridge
@@ -195,7 +201,7 @@ actor HIDInjector {
     }
 
     /// Upper bound for waiting on a reconnect's `initWithDevice:`. Together
-    /// with the 100ms state-read cap this keeps a shutdown drop inside the
+    /// with the 1s state-read cap this keeps a shutdown drop inside the
     /// 6s e2e CLI bound, including startup. A still-running init is not
     /// cancelled: the next reconnecting send adopts it if it has finished.
     private static let makeClientTimeout: TimeInterval = 0.15
