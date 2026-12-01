@@ -196,7 +196,7 @@ describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>
     // serve-sim:loop logs event-loop stalls, which look like hung tap CLIs on CI.
     server = spawn("node", [CLI, udid!, "--port", String(port)], {
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, DEBUG: "serve-sim:loop" },
+      env: { ...process.env, DEBUG: [process.env.DEBUG, "serve-sim:loop"].filter(Boolean).join(",") },
     });
     serverStartedAt = Date.now();
     const outLine = { value: true };

@@ -255,6 +255,7 @@ actor HIDInjector {
                     // Logged after unlock so a blocked stdout can't hold the lock.
                     let lateBy = self.timedOutThisFlight && self.flightEpoch == startedEpoch
                         ? Date().timeIntervalSince(startedAt) : nil
+                    let discarded = self.epoch != startedEpoch
                     // A newer flight owns the flags; a stale completion must not overwrite it.
                     if self.flightEpoch == startedEpoch && self.epoch == startedEpoch {
                         self.client = result
@@ -264,7 +265,9 @@ actor HIDInjector {
                     }
                     self.condition.unlock()
                     if let lateBy {
-                        let outcome = result == nil ? "failed" : "finished; the next input adopts it"
+                        let outcome = result == nil ? "failed"
+                            : discarded ? "finished after the device left Booted; discarded"
+                            : "finished; the next input adopts it"
                         HIDInjector.logLine("[hid] SimDeviceLegacyHIDClient init \(String(format: "%.2f", lateBy))s after it started: \(outcome)")
                     }
                 }
