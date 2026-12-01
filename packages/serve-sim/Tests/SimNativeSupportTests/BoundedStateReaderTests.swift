@@ -64,11 +64,25 @@ final class BoundedStateReaderTests: XCTestCase {
             return 3
         }
         XCTAssertEqual(reader.probe(), .timedOut)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
-            hold.lock(); stuck = false; hold.broadcast(); hold.unlock()
-        }
+
+        // Join the still-in-flight read before releasing it. A delayed
+        // asyncAfter can finish the first flight first, so the second probe
+        // would start a new read and fail `calls == 1`.
+        var second: BoundedStateReader.Probe?
+        let secondDone = DispatchSemaphore(value: 0)
         let t0 = Date()
-        XCTAssertEqual(reader.probe(timeout: 2), .ready(3))
+        DispatchQueue.global(qos: .userInitiated).async {
+            second = reader.probe(timeout: 2)
+            secondDone.signal()
+        }
+        let joined = Date().addingTimeInterval(1)
+        while reader.waiterCount < 1 && Date() < joined {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        XCTAssertGreaterThanOrEqual(reader.waiterCount, 1)
+        hold.lock(); stuck = false; hold.broadcast(); hold.unlock()
+        secondDone.wait()
+        XCTAssertEqual(second, .ready(3))
         XCTAssertLessThan(Date().timeIntervalSince(t0), 1)
         XCTAssertEqual(calls, 1)
     }
