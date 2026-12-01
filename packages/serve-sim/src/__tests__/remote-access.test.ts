@@ -5,6 +5,7 @@ import { connect, type AddressInfo, type Socket } from "net";
 import { networkInterfaces } from "os";
 import { join } from "path";
 import WebSocket from "ws";
+import { DeviceSession, registerDeviceSessionForTests } from "../device-session";
 import { simMiddleware } from "../middleware";
 import {
   AUTH_COOKIE,
@@ -33,6 +34,41 @@ const AUTH_TOKEN = "remote-auth-token-for-tests";
 // Pinned to a device that has no state file, so the preview serves the
 // minimal empty-state config.
 const DEVICE = "00000000-0000-0000-0000-000000000000";
+// The authenticated `/stream.avcc` handshake needs a session the route can
+// open. Register one with stubbed capture/HID so it never touches the native
+// addon, simctl, or a booted simulator (CI runs on Linux).
+const STREAM_DEVICE = "00000000-0000-0000-0000-0000000000a1";
+const unregisterStreamSession = registerDeviceSessionForTests(
+  new DeviceSession(STREAM_DEVICE, {
+    capture: {
+      start: async () => {},
+      stop: async () => {},
+      subscribeMjpeg: async () => () => {},
+      subscribeAvcc: async () => () => {},
+      subscribeSize: async () => () => {},
+      snapshotJpeg: async () => null,
+      setPreferredScreenSize: async () => {},
+    },
+    hid: {
+      touch: async () => {},
+      multiTouch: async () => {},
+      button: async () => {},
+      buttonHid: async () => {},
+      key: async () => {},
+      scroll: async () => {},
+      digitalCrown: async () => {},
+      orientation: async () => false,
+      memoryWarning: async () => {},
+      softwareKeyboard: async () => {},
+      caDebug: async () => false,
+      hardwareKeyboard: async () => false,
+      pose: async () => false,
+      hinge: async () => false,
+    },
+    readDeviceHubInputShadowed: async () => null,
+    rollingBuffer: null,
+  }),
+);
 const PROXY = { "X-Forwarded-For": "203.0.113.7", "X-Forwarded-Proto": "https" };
 
 interface Res { status: number; headers: Record<string, string | string[] | undefined>; body: string }
@@ -267,6 +303,7 @@ function closeServer(server: Server | undefined): Promise<void> {
 
 afterAll(async () => {
   await Promise.all([closeServer(withToken?.server), closeServer(noToken?.server)]);
+  unregisterStreamSession();
 });
 
 const bearer = { Authorization: `Bearer ${AUTH_TOKEN}` };
@@ -541,12 +578,12 @@ describe("grid, DevTools, and helper routes require auth remotely", () => {
     expect(authed).not.toBe(-1);
     // The stream route completes the handshake (an older server without the
     // route answers 400 here), for both the path and `?device=` forms.
-    // Bun 1.3's node:http upgrade socket hides every status (see the front
-    // server suite below, which checks the same thing there).
-    for (const path of [`/helper/${DEVICE}/stream.avcc`, `/helper/stream.avcc?device=${DEVICE}`]) {
-      const status = await upgrade(`ws://127.0.0.1:${withToken.port}${path}`, { ...PROXY, ...bearer });
-      if (upgradeRejectionsVisible) expect(status).toBe("open");
-      else expect([0, "open"]).toContain(status);
+    // Bun 1.3's node:http upgrade socket hides every status, the 101 included,
+    // and the stubbed session keeps the socket open, so there is nothing to
+    // observe there; the front server suite below checks it on every runtime.
+    if (!upgradeRejectionsVisible) return;
+    for (const path of [`/helper/${STREAM_DEVICE}/stream.avcc`, `/helper/stream.avcc?device=${STREAM_DEVICE}`]) {
+      expect(await upgrade(`ws://127.0.0.1:${withToken.port}${path}`, { ...PROXY, ...bearer })).toBe("open");
     }
   });
 
@@ -883,9 +920,10 @@ describe.skipIf(!process.versions.bun)("Bun front server shows upgrade rejection
   });
 
   test("an authenticated H.264 stream upgrade completes the handshake", async () => {
-    // An older server without the route answers 400; 101 proves the upgrade
-    // reached the stream handler, for both the path and `?device=` forms.
-    for (const path of [`/helper/${DEVICE}/stream.avcc`, `/helper/stream.avcc?device=${DEVICE}`]) {
+    // An older server without the route answers 400 and an unknown device 404;
+    // 101 proves the upgrade reached the stream handler and attached to the
+    // (stubbed) session, for both the path and `?device=` forms.
+    for (const path of [`/helper/${STREAM_DEVICE}/stream.avcc`, `/helper/stream.avcc?device=${STREAM_DEVICE}`]) {
       expect(await upgrade(`ws://127.0.0.1:${PORT_AUTH}${path}`, { ...PROXY, ...bearer })).toBe("open");
       expect(await upgrade(`ws://127.0.0.1:${PORT_OPEN}${path}`)).toBe("open");
     }

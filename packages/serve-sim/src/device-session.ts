@@ -2244,6 +2244,18 @@ export function getDeviceSession(udid: string): DeviceSession {
   return session;
 }
 
+/**
+ * Test seam: serve `session` (built with injected dependencies) from the
+ * registry so routes resolve it without native capture or a booted simulator.
+ * Returns a cleanup that closes and unregisters it.
+ */
+export function registerDeviceSessionForTests(session: DeviceSession): () => void {
+  sessions.set(session.udid, session);
+  return () => {
+    if (sessions.get(session.udid) === session) closeDeviceSession(session.udid);
+  };
+}
+
 export function closeDeviceSession(udid: string): void {
   const session = sessions.get(udid);
   if (session) {
