@@ -111,8 +111,13 @@ let painted: number;
 /** Bytes the GET body sends; it ends after them when `fetchEnds`. */
 let fetchBody: number[];
 let fetchEnds: boolean;
-/** GET outcome: a 200 stream, a non-2xx status, or a network error. */
-let fetchResult: "ok" | 502 | "network-error";
+/**
+ * GET outcome: a 200 stream, a non-2xx status (finite body), a non-2xx whose
+ * body never ends, or a network error.
+ */
+let fetchResult: "ok" | 502 | "502-endless" | "network-error";
+/** Error bodies the hook cancelled. */
+let cancelledErrorBodies: number;
 
 /** The page the viewer is served from (drives the handshake timeout). */
 const setPage = (href: string) => {
@@ -139,6 +144,7 @@ beforeEach(() => {
   fetchBody = [0, 0, 0, 0];
   fetchEnds = false;
   fetchResult = "ok";
+  cancelledErrorBodies = 0;
   setPage("https://tunnel.example/");
   (globalThis as Record<string, unknown>).WebSocket = FakeWebSocket;
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -151,6 +157,12 @@ beforeEach(() => {
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     fetches.push(url);
     if (fetchResult === "network-error") throw new TypeError("Failed to fetch");
+    if (fetchResult === "502-endless") {
+      return new Response(new ReadableStream<Uint8Array>({
+        start(c) { c.enqueue(new TextEncoder().encode("Bad Gateway")); },
+        cancel() { cancelledErrorBodies++; },
+      }), { status: 502 });
+    }
     if (fetchResult !== "ok") return new Response("Bad Gateway", { status: fetchResult });
     const signal = init!.signal!;
     return new Response(new ReadableStream<Uint8Array>({
@@ -205,6 +217,44 @@ const remoteHandshakeMs = AVCC_WS_REMOTE_HANDSHAKE_TIMEOUT_MS / 50;
 const LOCAL_PAGE = "http://127.0.0.1:3412/";
 const LOCAL_URL = "http://127.0.0.1:3412/helper/UDID";
 
+/** Drain pending microtasks (promise chains inside the hook). */
+const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+
+/**
+ * A manual clock for `setTimeout`/`clearTimeout`, so a deadline assertion
+ * can't be tripped by a paused worker. Timers fire only from `advance`.
+ */
+function installManualClock() {
+  const prevSet = globalThis.setTimeout;
+  const prevClear = globalThis.clearTimeout;
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  globalThis.setTimeout = ((fn: () => void, ms = 0) => {
+    const id = nextId++;
+    timers.set(id, { at: now + ms, fn });
+    return id;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((id: number) => { timers.delete(id); }) as typeof clearTimeout;
+  return {
+    advance(ms: number) {
+      const until = now + ms;
+      for (;;) {
+        const due = [...timers].filter(([, t]) => t.at <= until).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        now = due[1].at;
+        due[1].fn();
+      }
+      now = until;
+    },
+    uninstall() {
+      globalThis.setTimeout = prevSet;
+      globalThis.clearTimeout = prevClear;
+    },
+  };
+}
+
 describe("avccWebSocketUrl", () => {
   test("maps the fetch base onto ws(s) at the same path", () => {
     expect(avccWebSocketUrl("https://t.example/helper/U")).toBe("wss://t.example/helper/U/stream.avcc");
@@ -239,17 +289,33 @@ describe("useAvccStream transport", () => {
     expect(fetches).toEqual(["https://tunnel.example/helper/UDID/stream.avcc"]);
   });
 
-  test("a silent open WebSocket is closed and reconnected over the WebSocket", async () => {
+  test("a WebSocket that streamed and then goes silent is closed and reconnected over the WebSocket", async () => {
     await mount();
+    await act(async () => { await wait(5); FakeWebSocket.instances[0]!.message([0, 0, 0, 0]); });
     await act(async () => { await wait(idleMs + retryMs + 40); });
     expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(2);
     expect(FakeWebSocket.instances[0]!.closed).toBe(true);
     expect(fetches).toEqual([]);
   });
 
-  test("a WebSocket that drops after opening is retried over the WebSocket", async () => {
+  test("a WebSocket that opens but never delivers a message falls back to the GET for that attempt", async () => {
     await mount();
-    await act(async () => { await wait(5); });
+    await act(async () => { await wait(idleMs + 10); });
+    expect(FakeWebSocket.instances[0]!.closed).toBe(true);
+    expect(fetches).toEqual(["https://tunnel.example/helper/UDID/stream.avcc"]);
+  });
+
+  test(`${AVCC_WS_MAX_PREOPEN_FAILURES} silent WebSockets while the GET answers latch the hook onto the GET`, async () => {
+    fetchEnds = true; // each GET ends at once, forcing a reconnect
+    await mount();
+    await act(async () => { await wait(AVCC_WS_MAX_PREOPEN_FAILURES * (idleMs + retryMs) + 6 * retryMs); });
+    expect(FakeWebSocket.instances.length).toBe(AVCC_WS_MAX_PREOPEN_FAILURES);
+    expect(fetches.length).toBeGreaterThan(AVCC_WS_MAX_PREOPEN_FAILURES + 1);
+  });
+
+  test("a WebSocket that drops after streaming is retried over the WebSocket", async () => {
+    await mount();
+    await act(async () => { await wait(5); FakeWebSocket.instances[0]!.message([0, 0, 0, 0]); });
     await act(async () => { FakeWebSocket.instances[0]!.close(); await wait(retryMs + 20); });
     expect(FakeWebSocket.instances.length).toBe(2);
     expect(fetches).toEqual([]);
@@ -270,13 +336,19 @@ describe("useAvccStream WebSocket handshake timeout", () => {
   test("an upgrade that never answers falls back to the GET after the handshake timeout, not the idle window", async () => {
     setPage(LOCAL_PAGE);
     FakeWebSocket.mode = "hang";
-    await mount(LOCAL_URL);
-    await act(async () => { await wait(handshakeMs / 2); });
-    expect(fetches).toEqual([]);
-    await act(async () => { await wait(handshakeMs / 2 + 10); });
-    expect(FakeWebSocket.instances[0]!.closed).toBe(true);
-    expect(fetches).toEqual([`${LOCAL_URL}/stream.avcc`]);
-    expect(handshakeMs + 10).toBeLessThan(idleMs);
+    const clock = installManualClock();
+    try {
+      await mount(LOCAL_URL);
+      await act(async () => { clock.advance(AVCC_WS_HANDSHAKE_TIMEOUT_MS - 1); await flush(); });
+      expect(FakeWebSocket.instances[0]!.closed).toBe(false);
+      expect(fetches).toEqual([]);
+      await act(async () => { clock.advance(1); await flush(); });
+      expect(FakeWebSocket.instances[0]!.closed).toBe(true);
+      expect(fetches).toEqual([`${LOCAL_URL}/stream.avcc`]);
+      expect(AVCC_WS_HANDSHAKE_TIMEOUT_MS).toBeLessThan(STREAM_READ_IDLE_MS);
+    } finally {
+      clock.uninstall();
+    }
   });
 
   test("short timeout on loopback pages, longer on remote ones", () => {
@@ -325,8 +397,8 @@ describe("useAvccStream WebSocket handshake timeout", () => {
     expect(fetches.length).toBeGreaterThan(AVCC_WS_MAX_PREOPEN_FAILURES + 1);
   });
 
-  test("a WebSocket that opens resets the failure count", async () => {
-    // hang (1 failure) → GET → open (reset) → hang → GET → hang (2) → GET only.
+  test("a WebSocket that streams resets the failure count", async () => {
+    // hang (1 failure) → GET → stream (reset) → hang → GET → hang (2) → GET only.
     setPage(LOCAL_PAGE);
     FakeWebSocket.plan = ["hang", "open"];
     FakeWebSocket.mode = "hang";
@@ -334,7 +406,7 @@ describe("useAvccStream WebSocket handshake timeout", () => {
     await mount(LOCAL_URL);
     await act(async () => { await wait(handshakeMs + retryMs + 10); });
     expect(FakeWebSocket.instances.length).toBe(2);
-    await act(async () => { FakeWebSocket.instances[1]!.close(); await wait(2 * (handshakeMs + retryMs) + 6 * retryMs); });
+    await act(async () => { FakeWebSocket.instances[1]!.message([0, 0, 0, 0]); FakeWebSocket.instances[1]!.close(); await wait(2 * (handshakeMs + retryMs) + 6 * retryMs); });
     // Without the reset the second hang would have been the cap: 3 sockets.
     expect(FakeWebSocket.instances.length).toBe(4);
   });
@@ -361,6 +433,16 @@ describe("useAvccStream WebSocket handshake timeout", () => {
       expect(fetches.length).toBe(fetchesBefore);
     });
   }
+
+  test("a non-2xx GET whose body never ends is cancelled and the WebSocket retried", async () => {
+    FakeWebSocket.mode = "fail";
+    fetchResult = "502-endless";
+    await mount();
+    await act(async () => { await wait(retryMs + retryMs / 2); });
+    expect(cancelledErrorBodies).toBeGreaterThanOrEqual(1);
+    expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(2);
+    expect(stats.connections).toBe(0);
+  });
 });
 
 describe("useAvccStream decoder acceleration fallback", () => {
@@ -372,7 +454,7 @@ describe("useAvccStream decoder acceleration fallback", () => {
     });
   };
 
-  test("a machine without a hardware H.264 decoder retries in software instead of dropping to MJPEG", async () => {
+  test("a machine without a hardware H.264 decoder retries with no preference instead of dropping to MJPEG", async () => {
     FakeDecoder.reject.add("prefer-hardware");
     await mount();
     await act(async () => { await wait(5); });
@@ -388,7 +470,7 @@ describe("useAvccStream decoder acceleration fallback", () => {
     expect(fetches).toEqual([]);
   });
 
-  test("stays in software across later reconnects", async () => {
+  test("keeps the relaxed preference across later reconnects", async () => {
     FakeDecoder.reject.add("prefer-hardware");
     await mount();
     await act(async () => { await wait(5); });
@@ -400,7 +482,7 @@ describe("useAvccStream decoder acceleration fallback", () => {
     expect(decoderErrors).toBe(0);
   });
 
-  test("drops to MJPEG only when software decode fails too", async () => {
+  test("drops to MJPEG only when the no-preference retry fails too", async () => {
     FakeDecoder.reject.add("prefer-hardware");
     FakeDecoder.reject.add("no-preference");
     await mount();
@@ -412,7 +494,7 @@ describe("useAvccStream decoder acceleration fallback", () => {
     expect(decoderErrors).toBe(1);
   });
 
-  test("a synchronous configure() rejection retries in software on the same connection", async () => {
+  test("a synchronous configure() rejection retries with no preference on the same connection", async () => {
     FakeDecoder.throwOn.add("prefer-hardware");
     await mount();
     await act(async () => { await wait(5); });
@@ -444,19 +526,70 @@ describe("useAvccStream decoder acceleration fallback", () => {
     await act(async () => { FakeDecoder.instances[0]!.fail("Unsupported configuration", "OperationError"); await wait(retryMs + 10); });
     expect(FakeWebSocket.instances.length).toBe(2);
     // An ordinary drop of the new connection waits the normal retry delay.
-    await act(async () => { FakeWebSocket.instances[1]!.close(); await wait(retryMs / 2); });
+    await act(async () => { FakeWebSocket.instances[1]!.message([0, 0, 0, 0]); FakeWebSocket.instances[1]!.close(); await wait(retryMs / 2); });
     expect(FakeWebSocket.instances.length).toBe(2);
     await act(async () => { await wait(retryMs); });
     expect(FakeWebSocket.instances.length).toBe(3);
   });
 
-  test("the GET path also reconnects for the software retry", async () => {
+  test("a late error from the previous connection's decoder doesn't close the next connection", async () => {
+    await mount();
+    await act(async () => { await wait(5); });
+    // Connection A configures a hardware decoder, then drops.
+    await act(async () => { FakeWebSocket.instances[0]!.message(DESCRIPTION); await wait(5); });
+    FakeWebSocket.mode = "hang";
+    await act(async () => { FakeWebSocket.instances[0]!.close(); await wait(retryMs + 10); });
+    // Connection B is mid-handshake when A's decoder reports its error.
+    expect(FakeWebSocket.instances.length).toBe(2);
+    await act(async () => { FakeDecoder.instances[0]!.fail("Unsupported configuration", "OperationError"); await wait(5); });
+    expect(FakeWebSocket.instances[1]!.closed).toBe(false);
+    expect(fetches).toEqual([]);
+    // B opens and streams; its own decoder uses the relaxed preference.
+    await act(async () => {
+      FakeWebSocket.instances[1]!.onopen?.();
+      FakeWebSocket.instances[1]!.message(DESCRIPTION);
+      FakeWebSocket.instances[1]!.message(KEYFRAME);
+      await wait(5);
+    });
+    expect(FakeDecoder.configured).toEqual(["prefer-hardware", "no-preference"]);
+    expect(painted).toBe(1);
+    expect(decoderErrors).toBe(0);
+  });
+
+  test("a late error from a replaced connection's decoder that was already decoding doesn't drop the session to MJPEG", async () => {
+    await mount();
+    await act(async () => { await wait(5); });
+    // Connection A decodes a frame on hardware, then drops.
+    await feed(FakeWebSocket.instances[0]!);
+    expect(painted).toBe(1);
+    FakeWebSocket.mode = "hang";
+    await act(async () => { FakeWebSocket.instances[0]!.close(); await wait(retryMs + 10); });
+    expect(FakeWebSocket.instances.length).toBe(2);
+    // A's decoder errors while B is mid-handshake.
+    await act(async () => { FakeDecoder.instances[0]!.fail(); await wait(5); });
+    expect(decoderErrors).toBe(0);
+    expect(FakeWebSocket.instances[1]!.closed).toBe(false);
+    // B opens and streams on a fresh decoder.
+    await act(async () => {
+      FakeWebSocket.instances[1]!.onopen?.();
+      FakeWebSocket.instances[1]!.message(DESCRIPTION);
+      FakeWebSocket.instances[1]!.message(KEYFRAME);
+      await wait(5);
+    });
+    expect(FakeDecoder.instances.length).toBe(2);
+    expect(painted).toBe(2);
+    expect(decoderErrors).toBe(0);
+  });
+
+  test("the GET path also reconnects for the no-preference retry", async () => {
     FakeWebSocket.mode = "fail";
     FakeDecoder.reject.add("prefer-hardware");
     fetchBody = [...DESCRIPTION, ...KEYFRAME];
     await mount();
     await act(async () => { await wait(10); });
-    // Second attempt: WS fails again, so this hook is now GET-only.
+    // The decoder retry dropped the first GET, which still counts as "answered"
+    // (its WS had failed). Second attempt: WS fails again, reaching the cap;
+    // from the third on it's GET-only.
     await act(async () => { await wait(10); });
     expect(FakeDecoder.configured).toEqual(["prefer-hardware", "no-preference"]);
     expect(fetches.length).toBe(2);

@@ -580,7 +580,8 @@ describe("grid, DevTools, and helper routes require auth remotely", () => {
     // route answers 400 here), for both the path and `?device=` forms.
     // Bun 1.3's node:http upgrade socket hides every status, the 101 included,
     // and the stubbed session keeps the socket open, so there is nothing to
-    // observe there; the front server suite below checks it on every runtime.
+    // observe there. So Node runs this node:http check and Bun relies on the
+    // front server suite below (which only runs on Bun).
     if (!upgradeRejectionsVisible) return;
     for (const path of [`/helper/${STREAM_DEVICE}/stream.avcc`, `/helper/stream.avcc?device=${STREAM_DEVICE}`]) {
       expect(await upgrade(`ws://127.0.0.1:${withToken.port}${path}`, { ...PROXY, ...bearer })).toBe("open");

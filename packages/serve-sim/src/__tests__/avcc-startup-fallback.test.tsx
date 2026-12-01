@@ -4,12 +4,25 @@ import { Window } from "happy-dom";
 import { join } from "path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { AVCC_FRAME_TIMEOUT_MS, type AvccFallbackEvent } from "../client/avcc-fallback";
-import { useAvccStartupFallback } from "../client/hooks/use-avcc-startup-fallback";
+import {
+  AVCC_FRAME_TIMEOUT_MS,
+  AVCC_REMOTE_FRAME_TIMEOUT_MS,
+  avccFallbackReducer,
+  TUNNEL_GET_HOLD_MS,
+  initialAvccFallback,
+  type AvccFallbackEvent,
+} from "../client/avcc-fallback";
+import { avccStartupWindowMs, useAvccStartupFallback } from "../client/hooks/use-avcc-startup-fallback";
+import {
+  AVCC_WS_HANDSHAKE_TIMEOUT_MS,
+  AVCC_WS_REMOTE_HANDSHAKE_TIMEOUT_MS,
+} from "../client/simulator/use-avcc-stream";
+import { STREAM_READ_IDLE_MS } from "../client/utils/stream-retry";
 
 // The startup window that drops a viewer from H.264 to MJPEG when no frame
-// lands. It must only run on a loopback page: through a tunnel the first
-// frames can arrive late and MJPEG is the worse path there.
+// lands. Short on a loopback page; through a tunnel the first frames can
+// arrive late and MJPEG is the worse path, so there it is only a long safety
+// net for a helper that never paints anything.
 
 const GLOBALS = ["window", "document", "navigator", "HTMLElement", "Element", "Node"] as const;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -54,7 +67,25 @@ async function render(active: boolean, pageHostname: string) {
   await act(async () => root!.render(<Probe active={active} pageHostname={pageHostname} />));
 }
 
-const windowMs = AVCC_FRAME_TIMEOUT_MS / SCALE;
+const windowMs = avccStartupWindowMs("localhost") / SCALE;
+const remoteWindowMs = AVCC_REMOTE_FRAME_TIMEOUT_MS / SCALE;
+
+describe("avccStartupWindowMs", () => {
+  test("a hung loopback handshake doesn't eat into the GET's startup window", () => {
+    expect(avccStartupWindowMs("127.0.0.1")).toBe(AVCC_WS_HANDSHAKE_TIMEOUT_MS + AVCC_FRAME_TIMEOUT_MS);
+  });
+
+  test("a remote page gets a much longer safety net", () => {
+    expect(avccStartupWindowMs("calm-dog.trycloudflare.com")).toBe(AVCC_REMOTE_FRAME_TIMEOUT_MS);
+  });
+
+  test("the remote safety net outlasts the slowest healthy tunnel start", () => {
+    // Remote handshake timeout, a WebSocket that opens and stays silent for
+    // the read-idle window, then the GET held by the tunnel — plus margin.
+    const slowestHealthyStart = AVCC_WS_REMOTE_HANDSHAKE_TIMEOUT_MS + STREAM_READ_IDLE_MS + TUNNEL_GET_HOLD_MS;
+    expect(AVCC_REMOTE_FRAME_TIMEOUT_MS).toBeGreaterThanOrEqual(slowestHealthyStart + 5_000);
+  });
+});
 
 describe("useAvccStartupFallback", () => {
   test("a loopback page times out to MJPEG when AVCC paints nothing", async () => {
@@ -63,10 +94,23 @@ describe("useAvccStartupFallback", () => {
     expect(events).toEqual(["timeout"]);
   });
 
-  test("a tunneled page never arms the startup timeout", async () => {
+  test("a tunneled page isn't dropped at the loopback window, only at the remote safety net", async () => {
     await render(true, "calm-dog.trycloudflare.com");
     await act(async () => { await wait(windowMs * 2 + 20); });
     expect(events).toEqual([]);
+    await act(async () => { await wait(remoteWindowMs - windowMs * 2 + 20); });
+    expect(events).toEqual(["timeout"]);
+  });
+
+  test("the safety net never drops a tunneled stream that is painting", async () => {
+    await render(true, "calm-dog.trycloudflare.com");
+    // A frame lands well before the remote deadline.
+    await act(async () => { await wait(windowMs); });
+    events.push("frame");
+    await act(async () => { await wait(remoteWindowMs - windowMs + 20); });
+    // The hook still fires its timeout, and the reducer ignores it.
+    expect(events).toEqual(["frame", "timeout"]);
+    expect(events.reduce(avccFallbackReducer, initialAvccFallback).fellBack).toBe(false);
   });
 
   test("an inactive AVCC path does not arm it", async () => {
