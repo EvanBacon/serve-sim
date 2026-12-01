@@ -49,6 +49,59 @@ final class BoundedStateReaderTests: XCTestCase {
         XCTAssertEqual(last, .ready(4))
     }
 
+    /// A touch-up gives up after its short budget; the next touch-down joins
+    /// the same read with a longer budget and must wait for it, not inherit
+    /// the earlier caller's timeout.
+    func testALongerBudgetStillWaitsForAReadAShorterOneGaveUpOn() {
+        let hold = NSCondition()
+        var stuck = true
+        var calls = 0
+        let reader = BoundedStateReader(timeout: 0.05) {
+            calls += 1
+            hold.lock()
+            while stuck { hold.wait() }
+            hold.unlock()
+            return 3
+        }
+        XCTAssertEqual(reader.probe(), .timedOut)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
+            hold.lock(); stuck = false; hold.broadcast(); hold.unlock()
+        }
+        let t0 = Date()
+        XCTAssertEqual(reader.probe(timeout: 2), .ready(3))
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 1)
+        XCTAssertEqual(calls, 1)
+    }
+
+    /// The budget runs from when the read started, so a caller joining a
+    /// long-stuck read (CoreSimulator lock during shutdown) fails fast
+    /// instead of adding a fresh wait to every tap.
+    func testJoiningAReadPastItsBudgetTimesOutImmediately() {
+        let hold = NSCondition()
+        var stuck = true
+        let reader = BoundedStateReader(timeout: 0.05) {
+            hold.lock()
+            while stuck { hold.wait() }
+            hold.unlock()
+            return 1
+        }
+        XCTAssertEqual(reader.probe(timeout: 0.15), .timedOut)
+        let t0 = Date()
+        XCTAssertEqual(reader.probe(timeout: 0.15), .timedOut)
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 0.03)
+        hold.lock(); stuck = false; hold.broadcast(); hold.unlock()
+    }
+
+    /// Host scheduling stall: the read takes ~0ms but its queue does not run
+    /// it for ~200ms. A probe with a 1s budget gets the value.
+    func testADelayedButFastReadIsReadyWithinALongerBudget() {
+        let reader = BoundedStateReader(timeout: 0.1) {
+            Thread.sleep(forTimeInterval: 0.2)
+            return 3
+        }
+        XCTAssertEqual(reader.probe(timeout: 1), .ready(3))
+    }
+
     func testOverlappingProbesShareOneRead() {
         let started = DispatchSemaphore(value: 0)
         let hold = DispatchSemaphore(value: 0)

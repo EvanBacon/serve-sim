@@ -34,12 +34,25 @@ public final class HIDDeliveryGate {
     /// CoreSimulator's `SimDeviceState` raw value for a booted device.
     public static let bootedState = 3
 
-    /// How long `admit` will wait for `SimDevice.state` when constructed
-    /// with a timeout. Kept short so a stuck read cannot miss the 2s e2e bound.
+    /// How long `admit(release: true)` waits for `SimDevice.state` when
+    /// constructed with a timeout. Short, because a touch-up is sent anyway
+    /// when the read is late, and waiting longer only holds the finger down.
     public static let stateReadTimeout: TimeInterval = BoundedStateReader.defaultTimeout
+
+    /// How long `admit()` waits for `SimDevice.state` before dropping new
+    /// input (a touch-down, move, button or key). The read itself takes
+    /// ~0ms; on a loaded host the probe's queue and the waiting thread can
+    /// both be descheduled for 100-400ms after a fresh boot and server start
+    /// (iOS 27.2, Xcode 27.2 beta, load average ~250 on 12 cores), and with a
+    /// 100ms budget that dropped the whole first tap (2 of 40 trials). One
+    /// second covers that and still leaves a read stuck behind `simctl
+    /// shutdown` well inside the CLI's 4s ack and the 6s e2e bound.
+    public static let newInputStateReadTimeout: TimeInterval = 1.0
 
     private let readState: () -> Int?
     private let reader: BoundedStateReader?
+    private let timeout: TimeInterval
+    private let releaseTimeout: TimeInterval
     private var lastLoggedState: Int?
     private var loggedTimeout = false
     private var needsReconnect = false
@@ -50,13 +63,18 @@ public final class HIDDeliveryGate {
     public init(readState: @escaping () -> Int?) {
         self.readState = readState
         self.reader = nil
+        self.timeout = 0
+        self.releaseTimeout = 0
     }
 
     /// Like `init(readState:)`, but each `admit` runs the probe on a private
-    /// queue and drops the input if it does not finish within `timeout`.
-    public init(readState: @escaping () -> Int?, timeout: TimeInterval) {
+    /// queue and drops the input if it does not finish within `timeout`
+    /// (`releaseTimeout` for a touch-up; defaults to `timeout`).
+    public init(readState: @escaping () -> Int?, timeout: TimeInterval, releaseTimeout: TimeInterval? = nil) {
         self.readState = readState
         self.reader = BoundedStateReader(timeout: timeout, read: readState)
+        self.timeout = timeout
+        self.releaseTimeout = releaseTimeout ?? timeout
     }
 
     /// `release` marks a touch-up. On a timed-out read it is still delivered
@@ -65,7 +83,7 @@ public final class HIDDeliveryGate {
     /// became a long-press (and SpringBoard's edit mode) when only the end's
     /// read stalled (2 of 80 first taps after a fresh boot, iOS 27.2).
     public func admit(release: Bool = false) -> Decision {
-        switch currentState() {
+        switch currentState(release: release) {
         case .timedOut:
             // A slow read on a still-Booted device is not a trip out of Booted.
             // Rebuilding the client (and resetting the Duo helper) on timeout
@@ -133,8 +151,8 @@ public final class HIDDeliveryGate {
         }
     }
 
-    private func currentState() -> BoundedStateReader.Probe {
-        if let reader { return reader.probe() }
+    private func currentState(release: Bool) -> BoundedStateReader.Probe {
+        if let reader { return reader.probe(timeout: release ? releaseTimeout : timeout) }
         return .ready(readState())
     }
 }
