@@ -108,8 +108,9 @@ public final class HIDClientChannel<Client: AnyObject> {
     /// acked or left half-delivered. `probe` isn't called when the device
     /// isn't booted or there is no client, and the probe slot is only
     /// consumed when `probe` returns true.
-    public func send(_ transmit: (Client) -> Bool, probe: ((Client) -> Bool)? = nil) -> Bool {
-        switch admitForSend() {
+    /// `release` marks a touch-up; see `HIDDeliveryGate.admit(release:)`.
+    public func send(_ transmit: (Client) -> Bool, probe: ((Client) -> Bool)? = nil, release: Bool = false) -> Bool {
+        switch admitForSend(release: release) {
         case .drop:
             return false
         case .deliver:
@@ -176,8 +177,8 @@ public final class HIDClientChannel<Client: AnyObject> {
 
     /// Like `admit()`, but while not-ready withholds the caller's event and
     /// lets one non-action probe through every `notReadyProbeInterval`.
-    private func admitForSend() -> SendAdmission {
-        switch gate.admit() {
+    private func admitForSend(release: Bool) -> SendAdmission {
+        switch gate.admit(release: release) {
         case .drop(let message):
             if let message { log(message) }
             return .drop
