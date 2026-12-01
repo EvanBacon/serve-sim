@@ -2250,6 +2250,9 @@ export function getDeviceSession(udid: string): DeviceSession {
  * Returns a cleanup that closes and unregisters it.
  */
 export function registerDeviceSessionForTests(session: DeviceSession): () => void {
+  if (sessions.has(session.udid)) {
+    throw new Error(`A device session is already registered for ${session.udid}`);
+  }
   sessions.set(session.udid, session);
   return () => {
     if (sessions.get(session.udid) === session) closeDeviceSession(session.udid);
