@@ -522,9 +522,9 @@ describe("grid, DevTools, and helper routes require auth remotely", () => {
     expect((await send(withToken.port, act, { method: "POST", headers: { ...json, Origin: "http://evil.example" }, body })).status).toBe(403);
   });
 
-  test("HID and DevTools WebSocket upgrades require the token remotely and a same-origin Origin", async () => {
+  test("HID, H.264 stream, and DevTools WebSocket upgrades require the token remotely and a same-origin Origin", async () => {
     for (const port of [noToken.port, withToken.port]) {
-      for (const path of [`/helper/${DEVICE}/ws`, "/devtools/page/1"]) {
+      for (const path of [`/helper/${DEVICE}/ws`, `/helper/${DEVICE}/stream.avcc`, `/helper/stream.avcc?device=${DEVICE}`, "/devtools/page/1"]) {
         const status = await upgrade(`ws://127.0.0.1:${port}${path}`, PROXY);
         expectUpgradeRefused(status, port === noToken.port ? 403 : 401);
         expectUpgradeRefused(
@@ -539,6 +539,15 @@ describe("grid, DevTools, and helper routes require auth remotely", () => {
     expect(authed).not.toBe(401);
     expect(authed).not.toBe(403);
     expect(authed).not.toBe(-1);
+    // The stream route completes the handshake (an older server without the
+    // route answers 400 here), for both the path and `?device=` forms.
+    // Bun 1.3's node:http upgrade socket hides every status (see the front
+    // server suite below, which checks the same thing there).
+    for (const path of [`/helper/${DEVICE}/stream.avcc`, `/helper/stream.avcc?device=${DEVICE}`]) {
+      const status = await upgrade(`ws://127.0.0.1:${withToken.port}${path}`, { ...PROXY, ...bearer });
+      if (upgradeRejectionsVisible) expect(status).toBe("open");
+      else expect([0, "open"]).toContain(status);
+    }
   });
 
   test("helper responses no longer send a wildcard CORS header", () => {
@@ -866,10 +875,19 @@ describe.skipIf(!process.versions.bun)("Bun front server shows upgrade rejection
   });
 
   test("remote-without-token and cross-origin upgrades return exact 401/403", async () => {
-    for (const path of [`/helper/${DEVICE}/ws`, "/devtools/page/1"]) {
+    for (const path of [`/helper/${DEVICE}/ws`, `/helper/${DEVICE}/stream.avcc`, "/devtools/page/1"]) {
       expect(await upgrade(`ws://127.0.0.1:${PORT_AUTH}${path}`, PROXY)).toBe(401);
       expect(await upgrade(`ws://127.0.0.1:${PORT_OPEN}${path}`, PROXY)).toBe(403);
       expect(await upgrade(`ws://127.0.0.1:${PORT_AUTH}${path}`, { Origin: "http://evil.example" })).toBe(403);
+    }
+  });
+
+  test("an authenticated H.264 stream upgrade completes the handshake", async () => {
+    // An older server without the route answers 400; 101 proves the upgrade
+    // reached the stream handler, for both the path and `?device=` forms.
+    for (const path of [`/helper/${DEVICE}/stream.avcc`, `/helper/stream.avcc?device=${DEVICE}`]) {
+      expect(await upgrade(`ws://127.0.0.1:${PORT_AUTH}${path}`, { ...PROXY, ...bearer })).toBe("open");
+      expect(await upgrade(`ws://127.0.0.1:${PORT_OPEN}${path}`)).toBe("open");
     }
   });
 });
