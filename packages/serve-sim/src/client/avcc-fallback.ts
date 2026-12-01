@@ -71,3 +71,25 @@ export function avccFallbackReducer(
  * "Connecting…".
  */
 export const AVCC_FRAME_TIMEOUT_MS = 4000;
+
+/**
+ * Whether the startup {@link AVCC_FRAME_TIMEOUT_MS} may drop to MJPEG. Only for
+ * a page served from loopback, where a missing frame means the helper can't
+ * serve H.264. Through a tunnel or proxy the first frames can legitimately
+ * arrive late (and MJPEG is the worse path there), so a remote page keeps
+ * retrying AVCC; it still falls back on a fatal decoder `error` or when the
+ * user/server forces MJPEG.
+ *
+ * Follow-up: this also covers LAN/Tailscale pages, not just tunnels. If a
+ * remote helper never sends H.264 and no decoder error fires (e.g. the encoder
+ * never produces frames), the viewer stays on "Connecting…". A much longer
+ * remote startup timeout (~20–30 s) would restore a safety net there.
+ */
+export function avccStartupFallbackAllowed(pageHostname: string): boolean {
+  const host = pageHostname.toLowerCase();
+  return host === "localhost"
+    || host.endsWith(".localhost")
+    || host === "[::1]"
+    || host === "::1"
+    || /^127(?:\.\d{1,3}){3}$/.test(host);
+}

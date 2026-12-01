@@ -94,6 +94,41 @@ export interface HidSocket {
   close(): void;
 }
 
+/**
+ * One `/stream.avcc` viewer over a WebSocket (middleware.ts frames it by
+ * hand). Unlike the long GET, a WebSocket is not buffered by Cloudflare quick
+ * tunnels (cloudflared#1449). Each binary message carries exactly one AVCC
+ * envelope, in the same order as the HTTP body.
+ */
+export interface AvccMessageSocket {
+  /** Underlying socket: its drain/close/error and writable state drive backpressure and teardown. */
+  readonly stream: FlushTarget;
+  /**
+   * Send `payload` as one binary message without copying it. `flushed` fires
+   * from the socket's write callback, once the bytes reached the OS.
+   */
+  sendBinary(payload: Uint8Array, flushed?: () => void): void;
+  close(): void;
+}
+
+/**
+ * Split a native AVCC buffer into its `[len:u32][tag][payload]` envelopes
+ * (views, no copies). Trailing bytes that don't form a whole envelope are
+ * returned as one last piece so nothing is silently dropped.
+ */
+export function splitAvccEnvelopes(data: Uint8Array): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  let offset = 0;
+  while (data.length - offset >= 5) {
+    const length = ((data[offset]! << 24) | (data[offset + 1]! << 16) | (data[offset + 2]! << 8) | data[offset + 3]!) >>> 0;
+    if (length < 1 || data.length - offset - 4 < length) break;
+    out.push(data.subarray(offset, offset + 4 + length));
+    offset += 4 + length;
+  }
+  if (offset < data.length) out.push(data.subarray(offset));
+  return out;
+}
+
 // AVCC seed tag (StreamFormat.AVCCEnvelope.seedTag). description/keyframe/delta
 // envelopes are framed natively; only the on-connect JPEG seed is built here.
 const AVCC_SEED_TAG = 0x04;
@@ -221,7 +256,19 @@ type StreamWriteState = {
   lastWriteAt: number | null;
 };
 
-function waitForDrain(res: ServerResponse, state?: StreamWriteState): Promise<void> {
+/**
+ * The writable surface `writeAndFlush` needs: an HTTP response, or the raw
+ * socket under a `/stream.avcc` WebSocket.
+ */
+type FlushTarget = {
+  readonly writableEnded: boolean;
+  readonly destroyed: boolean;
+  readonly writableNeedDrain: boolean;
+  once(event: "drain" | "close" | "error", listener: () => void): unknown;
+  off(event: "drain" | "close" | "error", listener: () => void): unknown;
+};
+
+function waitForDrain(res: FlushTarget, state?: StreamWriteState): Promise<void> {
   if (res.writableEnded || res.destroyed || !res.writableNeedDrain) return Promise.resolve();
 
   if (state) state.drainWaitSince ??= Date.now();
@@ -252,7 +299,7 @@ function waitForDrain(res: ServerResponse, state?: StreamWriteState): Promise<vo
  * callback of its last `res.write()` (writes complete in order).
  */
 async function writeAndFlush(
-  res: ServerResponse,
+  res: FlushTarget,
   write: (flushed: () => void) => void,
   state?: StreamWriteState,
 ): Promise<boolean> {
@@ -442,6 +489,7 @@ export class DeviceSession {
   private hardwareKeyboardQueue: Promise<void> = Promise.resolve();
   private duoStateQueue: Promise<void> = Promise.resolve();
   private readonly streamResponses = new Set<ServerResponse>();
+  private readonly avccSockets = new Set<AvccMessageSocket>();
   private readonly mjpegWriteStates = new Map<ServerResponse, StreamWriteState>();
   private touchGestureLog?: TouchGestureLog;
   private readonly streamHealth: Record<StreamEndpoint, StreamHealth> = {
@@ -584,6 +632,9 @@ export class DeviceSession {
       this.runCleanup("stream response close", () => { res.destroy(); });
     }
     this.streamResponses.clear();
+    for (const ws of this.avccSockets) {
+      this.runCleanup("AVCC socket close", () => ws.close());
+    }
     if (this.unsubscribeMjpeg) {
       this.runCleanup("shared MJPEG unsubscribe", this.unsubscribeMjpeg);
     }
@@ -838,6 +889,76 @@ export class DeviceSession {
       this.noteStreamFrame("avcc");
     });
     this.bindSubscription(res, unsubscribe);
+  }
+
+  /**
+   * `/stream.avcc` over a WebSocket: the same envelopes as {@link handleAvcc}
+   * (seed, then the subscription's description/keyframe/deltas), one per
+   * binary message. The upgrade is already authenticated and accepted.
+   *
+   * TODO(viewer-ack backpressure): the socket write callback only proves the
+   * bytes reached the local kernel; a tunnel can still queue seconds of
+   * frames. A per-N-frames client ack (skip delta encodes while more than K
+   * are unacked) would bound end-to-end latency.
+   */
+  attachAvccSocket(ws: AvccMessageSocket): void {
+    void this.serveAvccSocket(ws).catch((error) => {
+      this.streamHealth.avcc.last_error = {
+        at: new Date().toISOString(),
+        message: redactHome(error instanceof Error ? error.message : String(error)),
+      };
+      ws.close();
+    });
+  }
+
+  private async serveAvccSocket(ws: AvccMessageSocket): Promise<void> {
+    const socket = ws.stream;
+    const isClosed = () => socket.destroyed || socket.writableEnded;
+    await this.start();
+    if (isClosed()) return;
+    if (this.isStopped()) {
+      ws.close();
+      return;
+    }
+
+    this.avccSockets.add(ws);
+    this.streamHealth.avcc.open++;
+    let unsubscribe: Unsubscribe | null = null;
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      socket.off("close", cleanup);
+      socket.off("error", cleanup);
+      if (this.avccSockets.delete(ws)) this.streamHealth.avcc.open--;
+      if (unsubscribe) this.runCleanup("stream unsubscribe", unsubscribe);
+    };
+    socket.once("close", cleanup);
+    socket.once("error", cleanup);
+
+    // Same seed race as serveAvcc: drop it if H.264 got there first.
+    let streaming = false;
+    void this.seedJpeg().then((seed) => {
+      if (seed && !streaming && !closed && !isClosed()) ws.sendBinary(avccSeed(seed));
+    });
+
+    const unsub = await this.capture.subscribeAvcc(async (frame) => {
+      streaming = true;
+      if (closed) return;
+      const envelopes = splitAvccEnvelopes(frame.data);
+      if (envelopes.length === 0) return;
+      // Zero-copy: hold the native buffer until the last message's bytes
+      // reach the OS (socket writes complete in order), or the socket closes.
+      const delivered = await writeAndFlush(socket, (flushed) => {
+        envelopes.forEach((envelope, i) => ws.sendBinary(envelope, i === envelopes.length - 1 ? flushed : undefined));
+      });
+      if (delivered) this.noteStreamFrame("avcc");
+    });
+    if (closed) {
+      this.runCleanup("stream unsubscribe", unsub);
+      return;
+    }
+    unsubscribe = unsub;
   }
 
   handleConfig(_req: IncomingMessage, res: ServerResponse): void {
