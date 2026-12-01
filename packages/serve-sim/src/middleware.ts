@@ -16,7 +16,7 @@ import { WebSocket } from "ws";
 import { createAxStreamerCache } from "./ax";
 import { AX_AGENT_ENDPOINTS } from "./ax-agent-http";
 import { readCameraStatus } from "./camera-helper";
-import { getDeviceSession, closeDeviceSession, liveDeviceSessions, type HidSocket } from "./device-session";
+import { getDeviceSession, closeDeviceSession, liveDeviceSessions, type AvccMessageSocket, type DeviceSession, type HidSocket } from "./device-session";
 import { parseRollingBufferEnv } from "./rolling-buffer";
 import {
   buildDiagnosticsBundle,
@@ -605,7 +605,11 @@ function helperProxyTarget(rawUrl: string, prefix: string): { device: string | n
 const WS_ACCEPT_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 function websocketFrame(opcode: number, payload: Buffer<ArrayBufferLike>): Buffer {
-  const length = payload.length;
+  return Buffer.concat([websocketFrameHeader(opcode, payload.length), payload]);
+}
+
+/** Unmasked, final-fragment server frame header for a `length`-byte payload. */
+function websocketFrameHeader(opcode: number, length: number): Buffer {
   let header: Buffer;
   if (length < 126) {
     header = Buffer.from([0x80 | opcode, length]);
@@ -620,7 +624,7 @@ function websocketFrame(opcode: number, payload: Buffer<ArrayBufferLike>): Buffe
     header[1] = 127;
     header.writeBigUInt64BE(BigInt(length), 2);
   }
-  return Buffer.concat([header, payload]);
+  return header;
 }
 
 type ParsedWebSocketFrame = {
@@ -1035,6 +1039,60 @@ function rawHidSocket(socket: Socket, head: Buffer): HidSocket {
     },
     close: shutdown,
   };
+}
+
+/**
+ * Adapt a raw upgraded socket into the `/stream.avcc` WebSocket viewer the
+ * DeviceSession writes envelopes to. Incoming frames reuse the HID parser
+ * (ping → pong, close → shutdown); viewer messages are ignored for now.
+ * Each envelope goes out as a header write plus the payload by reference, so
+ * the native buffer is not copied and the write callback marks its flush.
+ */
+function rawAvccSocket(socket: Socket, head: Buffer): AvccMessageSocket {
+  const control = rawHidSocket(socket, head);
+  return {
+    stream: socket,
+    sendBinary(payload: Uint8Array, flushed?: () => void) {
+      // Nothing will be written, so release the native frame callback now
+      // rather than relying on a later close/error event to do it.
+      if (socket.destroyed || !socket.writable) {
+        flushed?.();
+        return;
+      }
+      socket.cork();
+      socket.write(websocketFrameHeader(0x2, payload.length));
+      socket.write(payload, flushed && (() => flushed()));
+      socket.uncork();
+    },
+    close: () => control.close(),
+  };
+}
+
+/** Upgrade an in-process `/stream.avcc` WebSocket onto a DeviceSession. Returns false when no session can serve it. */
+function attachAvccInProcess(req: SimReq, socket: Socket, head: Buffer, device: string | null): boolean {
+  if (!device) return false;
+  let session;
+  try {
+    session = getDeviceSession(device);
+  } catch {
+    return false;
+  }
+  acceptAvccWebSocket(req, socket, head, session);
+  return true;
+}
+
+/**
+ * Complete a `/stream.avcc` WebSocket upgrade (already authenticated) and hand
+ * the socket to `session`. Exported for tests.
+ */
+export function acceptAvccWebSocket(
+  req: SimReq,
+  socket: Socket,
+  head: Buffer,
+  session: Pick<DeviceSession, "attachAvccSocket">,
+): void {
+  if (!writeWebSocketAccept(req, socket)) return; // bad request handled
+  session.attachAvccSocket(rawAvccSocket(socket, head));
 }
 
 /** Upgrade an in-process HID `/ws` socket onto a DeviceSession. Returns false when no session can serve it. */
@@ -2691,6 +2749,13 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     if (helperTarget.upstreamPath === "/ws") {
       // HID input is delivered to the in-process DeviceSession.
       if (attachHidInProcess(req, socket, head, device)) return;
+      socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+      return;
+    }
+    if (requestPathname(helperTarget.upstreamPath) === "/stream.avcc") {
+      // The H.264 feed as one envelope per binary message. Same auth/origin
+      // gate as `/ws` (applied below in the outer handleUpgrade).
+      if (attachAvccInProcess(req, socket, head, device)) return;
       socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
       return;
     }

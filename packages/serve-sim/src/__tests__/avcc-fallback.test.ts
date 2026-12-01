@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   avccFallbackReducer,
+  avccStartupFallbackAllowed,
   initialAvccFallback,
   type AvccFallbackState,
 } from "../client/avcc-fallback";
@@ -50,5 +51,21 @@ describe("avccFallbackReducer", () => {
   test("once fallen back, further timeouts are idempotent", () => {
     const once = run(["timeout"]);
     expect(avccFallbackReducer(once, "timeout")).toEqual(once);
+  });
+});
+
+describe("avccStartupFallbackAllowed", () => {
+  test("a loopback page gets the short startup window", () => {
+    for (const host of ["localhost", "127.0.0.1", "127.0.0.2", "[::1]", "app.localhost", "localhost.", "app.localhost.", "LOCALHOST."]) {
+      expect(avccStartupFallbackAllowed(host)).toBe(true);
+    }
+  });
+
+  test("a tunneled or proxied page does not", () => {
+    // Cloudflare quick tunnels can hold the first frames past the startup
+    // window; MJPEG over the same tunnel is the worse path.
+    for (const host of ["calm-dog.trycloudflare.com", "sim.example.com", "192.168.1.20", "mac.tail1234.ts.net", "sim.example.com.", "localhost..", "notlocalhost."]) {
+      expect(avccStartupFallbackAllowed(host)).toBe(false);
+    }
   });
 });

@@ -23,7 +23,7 @@ let body: (signal: AbortSignal, entry: { cancelled: boolean }) => ReadableStream
 beforeEach(() => {
   dom = new Window({ url: "http://localhost/" });
   previous = new Map();
-  for (const name of [...GLOBALS, "VideoDecoder"]) {
+  for (const name of [...GLOBALS, "VideoDecoder", "WebSocket"]) {
     previous.set(name, (globalThis as Record<string, unknown>)[name]);
   }
   for (const name of GLOBALS) {
@@ -31,6 +31,15 @@ beforeEach(() => {
   }
   // Only presence is checked before fetching; no chunk here decodes.
   (globalThis as Record<string, unknown>).VideoDecoder = class {};
+  // These cover the GET fallback: the WebSocket upgrade fails before opening
+  // (an older helper), so every attempt reads the fetch body.
+  (globalThis as Record<string, unknown>).WebSocket = class {
+    binaryType = "";
+    onerror: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    constructor() { queueMicrotask(() => this.onerror?.()); }
+    close() {}
+  };
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   requests = [];
   realFetch = globalThis.fetch;
