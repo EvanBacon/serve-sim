@@ -16,6 +16,36 @@
 `helper.uptime_ms`). Clipboard path for #174 follows the same pattern
 (`payload_bytes`, `method`, `verified_readback`, `clipboard.send_ms`).
 
+## Proposed additive details keys (error reproduction)
+
+For silent failures (e.g. #103 infinite Connecting, #153 wrong coordinates):
+
+- `stream.stall` (bool): true when producer frames stop advancing while client is connected. Derived from existing `streamHealth`.
+- `producer_live` (bool): whether the native producer is still emitting.
+- `coord_space`: "display" | "native_portrait" at record time.
+- `orientation` / `observed_orientation`: from `screenConfig()` + dimension-swap observe path.
+- `frame`: {display, native_portrait} dimensions.
+- `remapped` / `remap_expected`: result of `rawPointForDisplayPoint`.
+- `source`: "cli" | "web".
+- `screen_changed`: true only if content seed (not frameSeq alone) differs after the action; idle re-emits of identical frames do not count.
+- `hid.state`, `inject.result`, `input.shadowed` (Device Hub), `ack` (for fire-and-forget inputs).
+
+These make the hang or mis-tap reproducible from the event log alone without pixel storage.
+
+## Proposed performance timing spans
+
+Additive millisecond keys on the same entries (no new kinds):
+
+- `input.send_ms`: wall time from command receipt to native inject dispatch.
+- `stream.ttff_ms`: time-to-first-frame (omit if no frame ever arrives).
+- `stream.reconnect_ms`: duration of silent-reconnect cycle.
+- `stream.producer_frame_age_ms`: age of last producer frame when client receives.
+- `camera.helper_shutdown_ms`, `helper.uptime_ms`.
+
+## Maintenance notes
+
+**Maintenance (2026-12-02):** #103 remains the highest-priority silent failure (infinite Connecting on 0.1.40+). No new repros since last pass. Proposed `stream.stall` + `producer_live` (from existing `streamHealth`) plus omit-on-no-frame for `stream.ttff_ms` continues to be the minimal additive change that makes the hang recordable without new client ingest. Error-repro fields for input (#153, #136) and performance timing spans remain prioritized next. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
+
 **Maintenance (2026-12-01):** #103 remains the highest-priority silent failure (infinite Connecting on 0.1.40+). No new repros since last pass. Proposed `stream.stall` + `producer_live` (from existing `streamHealth`) plus omit-on-no-frame for `stream.ttff_ms` continues to be the minimal additive change that makes the hang recordable without new client ingest. Error-repro fields for input (#153, #136) and performance timing spans remain prioritized next. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
 
 **Maintenance (2026-11-30):** #103 remains the highest-priority silent failure (infinite Connecting on 0.1.40+). No new repros since last pass. Proposed `stream.stall` + `producer_live` (from existing `streamHealth`) plus omit-on-no-frame for `stream.ttff_ms` continues to be the minimal additive change that makes the hang recordable without new client ingest. Error-repro fields for input (#153, #136) and performance timing spans remain prioritized next. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
