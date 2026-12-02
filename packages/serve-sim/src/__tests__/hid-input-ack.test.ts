@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { DeviceSession, type DeviceSessionDependencies } from "../device-session";
 import { deviceHubInputShadowedMessage } from "../device-hub-input";
 
@@ -188,6 +188,114 @@ describe("HID input acknowledgements (#136)", () => {
       { ack: 2, ok: false, error },
       { ack: 3, ok: false, error },
     ]);
+  });
+
+  test("the direct guest digitizer bypasses the legacy shadow gate for touch and typing only", async () => {
+    const s = session({ usesGuestDigitizer: async () => true }, async () => true);
+    s.send(0x03, { type: "begin", x: 0.4, y: 0.6, ack: 1 });
+    s.send(0x06, { type: "down", usage: 4, ack: 2 });
+    s.send(0x04, { button: "lock", ack: 3 });
+    await settle();
+    expect(s.calls.map((call) => call[0])).toEqual(["touch", "key"]);
+    const replies = s.replies.map((reply) => reply.body);
+    expect(replies).toHaveLength(3);
+    expect(replies).toEqual(expect.arrayContaining([
+      { ack: 1, ok: true },
+      { ack: 2, ok: true },
+      { ack: 3, ok: false, error: deviceHubInputShadowedMessage("ACK-UDID") },
+    ]));
+  });
+
+  test("direct input refreshes legacy shadow status without waiting for it", async () => {
+    let now = 0;
+    let probes = 0;
+    const refresh = Promise.withResolvers<boolean>();
+    const s = session(
+      { usesGuestDigitizer: async () => true },
+      async () => ++probes === 1 ? false : refresh.promise,
+      () => now,
+    );
+
+    s.send(0x06, { type: "down", usage: 4, ack: 1 });
+    await settle();
+    expect(s.replies[0]!.body).toEqual({ ack: 1, ok: true });
+    expect(probes).toBe(1);
+
+    now = 2_000;
+    s.send(0x06, { type: "up", usage: 4, ack: 2 });
+    s.send(0x03, { type: "begin", x: 0.4, y: 0.6, ack: 3 });
+    await settle();
+    expect(s.replies.slice(1).map((reply) => reply.body)).toEqual([
+      { ack: 2, ok: true },
+      { ack: 3, ok: true },
+    ]);
+    expect(probes).toBe(2);
+
+    refresh.resolve(true);
+    await settle();
+    s.send(0x04, { button: "lock", ack: 4 });
+    await settle();
+    expect(s.replies[3]!.body).toEqual({
+      ack: 4, ok: false, error: deviceHubInputShadowedMessage("ACK-UDID"),
+    });
+    expect(s.calls.map((call) => call[0])).toEqual(["key", "key", "touch"]);
+  });
+
+  test("a rejected direct input probe can be retried on the next frame", async () => {
+    let probes = 0;
+    const s = session({
+      usesGuestDigitizer: async () => {
+        if (++probes === 1) throw new Error("Digitizer probe failed");
+        return true;
+      },
+    }, async () => true);
+
+    s.send(0x06, { type: "down", usage: 4, ack: 1 });
+    await settle();
+    expect(s.replies).toEqual([{ tag: ACK_TAG, body: { ack: 1, ok: false } }]);
+    expect(s.calls).toEqual([]);
+
+    s.send(0x06, { type: "down", usage: 4, ack: 2 });
+    await settle();
+    expect(s.replies[1]).toEqual({ tag: ACK_TAG, body: { ack: 2, ok: true } });
+    expect(s.calls).toEqual([["key", "down", 4]]);
+    expect(probes).toBe(2);
+  });
+
+  test("legacy shadow warning is retried after a rejected capability probe", async () => {
+    let now = 0;
+    let attempts = 0;
+    const capability = Promise.withResolvers<boolean>();
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    const s = session({
+      usesGuestDigitizer: async () => ++attempts === 1 ? capability.promise : false,
+    }, async () => true, () => now);
+
+    try {
+      s.send(0x04, { button: "lock", ack: 1 });
+      await settle();
+      expect(attempts).toBe(1);
+      expect(s.replies[0]?.body).toEqual({
+        ack: 1, ok: false, error: deviceHubInputShadowedMessage("ACK-UDID"),
+      });
+      expect(warning).not.toHaveBeenCalled();
+
+      capability.reject(new Error("Digitizer probe failed"));
+      await settle();
+      now = 2_000;
+      s.send(0x04, { button: "lock", ack: 2 });
+      await settle();
+      expect(attempts).toBe(2);
+      expect(warning).toHaveBeenCalledTimes(1);
+      expect(warning).toHaveBeenCalledWith(`[hid] ${deviceHubInputShadowedMessage("ACK-UDID")}`);
+
+      now = 4_000;
+      s.send(0x04, { button: "lock", ack: 3 });
+      await settle();
+      expect(warning).toHaveBeenCalledTimes(1);
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   test("a burst of frames shares one shadow probe and is injected in send order", async () => {
