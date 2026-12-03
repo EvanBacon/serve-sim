@@ -367,7 +367,7 @@ type HidTransport = {
   | "hardwareKeyboard"
   | "pose"
   | "hinge"
-> & Partial<Pick<NativeHid, "close" | "isFoldable">>;
+> & Partial<Pick<NativeHid, "close" | "isFoldable" | "usesGuestDigitizer">>;
 
 export interface DeviceSessionDependencies {
   capture: CaptureTransport;
@@ -1005,15 +1005,17 @@ export class DeviceSession {
    */
   private async injectTap(point: { x: number; y: number }, holdMs: number): Promise<void> {
     await this.start();
-    if (await this.legacyInputShadowed()) {
-      throw new AxAgentError(503, "input_shadowed", deviceHubInputShadowedMessage(this.udid));
-    }
+    const refusal = this.inputRefusal(await this.digitizerInputShadowed());
+    if (refusal) throw new AxAgentError(503, "input_shadowed", refusal.error);
+    if (refusal === false) throw new Error("Simulator input session stopped.");
     if (this.width === 0 || this.height === 0) throw new Error("Screen size is not known yet; retry in a moment.");
     const orientation = cliInputOrientation(this.screenConfig());
     const touch = async (type: "begin" | "end") => {
       const raw = displayTouchToRaw({ type, x: point.x, y: point.y }, orientation);
       this.recordTouchEvent(raw);
-      await this.hid.touch(type, raw.x, raw.y, this.width, this.height, 0);
+      if (await this.hid.touch(type, raw.x, raw.y, this.width, this.height, 0) === false) {
+        throw new AxAgentError(503, "input_unavailable", `Simulator did not receive the tap's ${type} event. Retry the tap.`);
+      }
     };
     await touch("begin");
     await new Promise((resolve) => setTimeout(resolve, holdMs));
@@ -1590,7 +1592,7 @@ export class DeviceSession {
       case 0x03: {
         const raw = json<{ type: string; x: number; y: number; edge?: number; ack?: number }>();
         if (!raw) return false;
-        const refused = this.inputRefusal(await this.legacyInputShadowed());
+        const refused = this.inputRefusal(await this.digitizerInputShadowed());
         if (refused !== null) return refused;
         const m = withoutAck(raw);
         this.recordTouchEvent(m);
@@ -1622,7 +1624,7 @@ export class DeviceSession {
       case 0x05: {
         const m = json<{ type: string; x1: number; y1: number; x2: number; y2: number }>();
         if (!m) break;
-        const refused = this.inputRefusal(await this.legacyInputShadowed());
+        const refused = this.inputRefusal(await this.digitizerInputShadowed());
         if (refused !== null) return refused;
         this.recordHidEvent(tag, m);
         return (await this.hid.multiTouch(m.type as "begin" | "move" | "end", m.x1, m.y1, m.x2, m.y2, W, H)) !== false;
@@ -1630,7 +1632,7 @@ export class DeviceSession {
       case 0x06: {
         const m = json<{ type: string; usage: number }>();
         if (!m) break;
-        const refused = this.inputRefusal(await this.legacyInputShadowed());
+        const refused = this.inputRefusal(await this.digitizerInputShadowed());
         if (refused !== null) return refused;
         this.recordHidEvent(tag, m);
         const delivered = (await this.hid.key(m.type as "down" | "up", m.usage)) !== false;
@@ -1684,7 +1686,7 @@ export class DeviceSession {
         // Payload deltas are a fraction of the display; scale to device pixels.
         const m = json<{ dx: number; dy: number; x?: number; y?: number }>();
         if (!m) break;
-        const refused = this.inputRefusal(await this.legacyInputShadowed());
+        const refused = this.inputRefusal(await this.digitizerInputShadowed());
         if (refused !== null) return refused;
         this.recordHidEvent(tag, m);
         return (await this.hid.scroll(m.dx * W, m.dy * H, W, H, m.x, m.y)) !== false;
@@ -2024,6 +2026,29 @@ export class DeviceSession {
     return readDeviceHubInputShadowed;
   }
 
+  private guestDigitizerSupport?: Promise<boolean>;
+
+  private usesGuestDigitizer(): Promise<boolean> {
+    if (!this.guestDigitizerSupport) {
+      const probe = this.hid.usesGuestDigitizer?.() ?? Promise.resolve(false);
+      this.guestDigitizerSupport = probe.catch((error: unknown) => {
+        this.guestDigitizerSupport = undefined;
+        throw error;
+      });
+    }
+    return this.guestDigitizerSupport;
+  }
+
+  private digitizerInputShadowed(): Promise<boolean> {
+    if (!this.hid.usesGuestDigitizer) return this.legacyInputShadowed();
+    return this.usesGuestDigitizer().then((direct) => {
+      if (!direct) return this.legacyInputShadowed();
+      // Home can still use a legacy swipe, so keep its status reading fresh.
+      if (!this.isStopped()) this.maybeRefreshDeviceHubInput();
+      return false;
+    });
+  }
+
   private homeButtonRoute() {
     return homeButtonSessionRoute({
       knownOrientation: this.knownOrientation,
@@ -2077,11 +2102,12 @@ export class DeviceSession {
         // closed if we have already seen the flag as true.
         if (shadowed == null) return;
         this.deviceHubShadowed = shadowed;
-        if (shadowed && !this.deviceHubShadowWarned) {
-          this.deviceHubShadowWarned = true;
-          console.warn(`[hid] ${deviceHubInputShadowedMessage(this.udid)}`);
+        if (!shadowed) {
+          this.deviceHubShadowWarned = false;
+        } else if (!this.deviceHubShadowWarned) {
+          // A capability probe controls the warning, not the legacy input gate.
+          void this.warnAboutDeviceHubInput();
         }
-        if (!shadowed) this.deviceHubShadowWarned = false;
       } catch {
         this.deviceHubShadowedAt = this.now();
         this.deviceHubShadowSettled = true;
@@ -2092,6 +2118,17 @@ export class DeviceSession {
       if (this.deviceHubProbe === probe) this.deviceHubProbe = undefined;
     });
     return probe;
+  }
+
+  private async warnAboutDeviceHubInput(): Promise<void> {
+    try {
+      const direct = await this.usesGuestDigitizer();
+      if (this.isStopped() || !this.deviceHubShadowed || this.deviceHubShadowWarned) return;
+      this.deviceHubShadowWarned = true;
+      if (!direct) console.warn(`[hid] ${deviceHubInputShadowedMessage(this.udid)}`);
+    } catch {
+      // A failed capability check can retry on the next shadow reading.
+    }
   }
 
   private maybeRefreshDeviceHubInput(): void {
