@@ -44,6 +44,8 @@ Additive millisecond keys on the same entries (no new kinds):
 
 ## Maintenance notes
 
+**Maintenance (2026-12-06):** #103 remains the highest-priority silent failure (infinite Connecting on 0.1.40+). No new repros reported since last pass. Proposed `stream.stall` + `producer_live` (from existing `streamHealth`) plus omit-on-no-frame for `stream.ttff_ms` continues to be the minimal additive change that makes the hang recordable without new client ingest. Error-repro fields for input (#153, #136) and performance timing spans remain prioritized next. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
+
 **Maintenance (2026-12-05):** #103 remains the highest-priority silent failure (infinite Connecting on 0.1.40+). No new repros reported since last pass. Proposed `stream.stall` + `producer_live` (from existing `streamHealth`) plus omit-on-no-frame for `stream.ttff_ms` continues to be the minimal additive change that makes the hang recordable without new client ingest. Error-repro fields for input (#153, #136) and performance timing spans remain prioritized next. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
 
 **Maintenance (2026-12-04):** #103 remains the highest-priority silent failure (infinite Connecting on 0.1.40+). No new repros reported since last pass. Proposed `stream.stall` + `producer_live` (from existing `streamHealth`) plus omit-on-no-frame for `stream.ttff_ms` continues to be the minimal additive change that makes the hang recordable without new client ingest. Error-repro fields for input (#153, #136) and performance timing spans remain prioritized next. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
