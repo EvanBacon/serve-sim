@@ -146,7 +146,7 @@ public enum HIDKeyboardMapping {
     ]
 }
 
-/// Picks the pid that keyboard events for Device Hub should target.
+/// Picks the Device Hub process that keyboard events should target.
 ///
 /// NSRunningApplication can report -1 for a running Device Hub (seen with
 /// Xcode 27.0 on macOS 27.0.1, consistently across relaunches) even though
@@ -154,38 +154,89 @@ public enum HIDKeyboardMapping {
 /// at all. In that case the caller supplies the current user's processes whose
 /// executable is Device Hub's executable, and only an unambiguous match is used:
 /// keystrokes must reach exactly one Device Hub.
+///
+/// A valid reported pid is used as is, without consulting the executable path,
+/// so setups that already route through Device Hub keep doing so.
 public enum DeviceHubProcessResolver {
     public static func resolve(
         reportedProcessIdentifier: Int32,
-        executableMatches: () -> [Int32]
-    ) -> Int32? {
-        if reportedProcessIdentifier > 0 { return reportedProcessIdentifier }
-        let matches = Set(executableMatches().filter { $0 > 0 })
-        return matches.count == 1 ? matches.first : nil
+        executablePath: String?,
+        userIdentifier: UInt32,
+        executableMatches: (_ executablePath: String, _ userIdentifier: UInt32) -> [Int32]
+    ) -> DeviceHubProcessIdentity? {
+        if reportedProcessIdentifier > 0 {
+            return DeviceHubProcessIdentity(processIdentifier: reportedProcessIdentifier, source: .reported)
+        }
+        guard let executablePath else { return nil }
+        let matches = Set(executableMatches(executablePath, userIdentifier).filter { $0 > 0 })
+        guard matches.count == 1, let processIdentifier = matches.first else { return nil }
+        return DeviceHubProcessIdentity(
+            processIdentifier: processIdentifier,
+            source: .executableMatch(executablePath: executablePath, userIdentifier: userIdentifier)
+        )
     }
 }
 
-/// The Device Hub process a key sequence is latched to.
-///
-/// Resolving the process can mean walking the whole process table (see
-/// `DeviceHubProcessResolver`), so it happens once at the start of a sequence.
-/// Every later key only re-observes this one pid and checks that it is still
-/// the same executable owned by the same user, which also rejects a pid that
-/// was recycled by an unrelated process.
-public struct DeviceHubProcessIdentity: Equatable {
-    public let processIdentifier: Int32
-    public let executablePath: String
-    public let userIdentifier: UInt32
-
-    public init(processIdentifier: Int32, executablePath: String, userIdentifier: UInt32) {
-        self.processIdentifier = processIdentifier
-        self.executablePath = executablePath
-        self.userIdentifier = userIdentifier
+/// A resolved Device Hub process.
+public struct DeviceHubProcessIdentity: Equatable, Sendable {
+    public enum Source: Equatable, Sendable {
+        /// NSRunningApplication reported this pid directly.
+        case reported
+        /// Found by scanning for Device Hub's executable owned by this user.
+        case executableMatch(executablePath: String, userIdentifier: UInt32)
     }
 
-    /// `observedExecutablePath` / `observedUserIdentifier` describe whatever
-    /// currently runs as `processIdentifier`, or nil when nothing does.
-    public func isSameProcess(observedExecutablePath: String?, observedUserIdentifier: UInt32?) -> Bool {
-        observedExecutablePath == executablePath && observedUserIdentifier == userIdentifier
+    public let processIdentifier: Int32
+    public let source: Source
+
+    public init(processIdentifier: Int32, source: Source) {
+        self.processIdentifier = processIdentifier
+        self.source = source
+    }
+
+    /// Whether this process is still the Device Hub that was resolved.
+    ///
+    /// A reported pid stays valid while LaunchServices still lists it for
+    /// Device Hub (the check used before the executable fallback existed). A
+    /// scanned pid has no LaunchServices pid to compare against, so the
+    /// process at that pid must still run the same executable as the same
+    /// user, which also rejects a pid recycled by an unrelated process. Both
+    /// checks look at one pid and never walk the process table.
+    public func isRunning(
+        reportedProcessIdentifiers: () -> [Int32],
+        observe: (Int32) -> (executablePath: String, userIdentifier: UInt32)?
+    ) -> Bool {
+        switch source {
+        case .reported:
+            return reportedProcessIdentifiers().contains(processIdentifier)
+        case .executableMatch(let executablePath, let userIdentifier):
+            guard let observed = observe(processIdentifier) else { return false }
+            return observed.executablePath == executablePath && observed.userIdentifier == userIdentifier
+        }
+    }
+}
+
+/// Keeps a resolved Device Hub process across key sequences.
+///
+/// Resolving can mean walking the whole process table, so it happens only when
+/// nothing is latched or the latched process fails its liveness check. Each
+/// new key sequence otherwise reuses the latched process after one cheap
+/// `isRunning` check.
+public struct DeviceHubProcessLatch {
+    public private(set) var process: DeviceHubProcessIdentity?
+
+    public init() {}
+
+    public mutating func acquire(
+        isRunning: (DeviceHubProcessIdentity) -> Bool,
+        resolve: () -> DeviceHubProcessIdentity?
+    ) -> DeviceHubProcessIdentity? {
+        if let process, isRunning(process) { return process }
+        process = resolve()
+        return process
+    }
+
+    public mutating func invalidate() {
+        process = nil
     }
 }

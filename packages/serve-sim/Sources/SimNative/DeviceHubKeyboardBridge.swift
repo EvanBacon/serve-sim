@@ -34,6 +34,8 @@ final class DeviceHubKeyboardBridge {
     private let targetWindowTitle: String
 
     private var activeTarget: ActiveTarget?
+    /// Outlives key sequences so a new sequence does not re-resolve the process.
+    private var processLatch = DeviceHubProcessLatch()
     private var pressedUsages = Set<UInt32>()
     private var lastUnavailableReason: String?
 
@@ -108,8 +110,9 @@ final class DeviceHubKeyboardBridge {
         let target: ActiveTarget
         if keyDown {
             if let activeTarget {
-                guard Self.isRunning(activeTarget.process) else {
+                guard isRunning(activeTarget.process) else {
                     resetSequence()
+                    processLatch.invalidate()
                     return unavailable("Device Hub exited during a key sequence")
                 }
                 target = activeTarget
@@ -121,8 +124,9 @@ final class DeviceHubKeyboardBridge {
         } else {
             // An up event whose down used Indigo must stay on Indigo too.
             guard pressedUsages.contains(usage), let activeTarget else { return false }
-            guard Self.isRunning(activeTarget.process) else {
+            guard isRunning(activeTarget.process) else {
                 resetSequence()
+                processLatch.invalidate()
                 return unavailable("Device Hub exited during a key sequence")
             }
             target = activeTarget
@@ -152,20 +156,18 @@ final class DeviceHubKeyboardBridge {
         return true
     }
 
+    /// Validate the route for a new key sequence. The process is reused from
+    /// the latch while it is still running; the focused-window check runs for
+    /// every sequence so keys never reach a different simulator's window.
     private func resolveTarget() -> ActiveTarget? {
-        let applications = runningDeviceHubs()
-        guard applications.count == 1, let application = applications.first else {
-            let reason = applications.isEmpty
-                ? "Device Hub from the selected Xcode is not running"
-                : "multiple matching Device Hub processes are running"
-            _ = unavailable(reason)
-            return nil
-        }
+        var latch = processLatch
+        let process = latch.acquire(
+            isRunning: { isRunning($0) },
+            resolve: { resolveProcess() }
+        )
+        processLatch = latch
+        guard let process else { return nil }
 
-        guard let process = Self.processIdentity(of: application) else {
-            _ = unavailable("Device Hub's process identifier could not be resolved")
-            return nil
-        }
         let processIdentifier = process.processIdentifier
         let route = DeviceHubWindowRouter.route(
             windows: Self.visibleWindows(processIdentifier: processIdentifier),
@@ -181,6 +183,31 @@ final class DeviceHubKeyboardBridge {
         }
     }
 
+    /// Find the Device Hub process. The process table is scanned only when
+    /// NSRunningApplication reports no usable pid.
+    private func resolveProcess() -> DeviceHubProcessIdentity? {
+        let applications = runningDeviceHubs()
+        guard applications.count == 1, let application = applications.first else {
+            let reason = applications.isEmpty
+                ? "Device Hub from the selected Xcode is not running"
+                : "multiple matching Device Hub processes are running"
+            _ = unavailable(reason)
+            return nil
+        }
+
+        let process = DeviceHubProcessResolver.resolve(
+            reportedProcessIdentifier: application.processIdentifier,
+            executablePath: application.executableURL?.resolvingSymlinksInPath().path,
+            userIdentifier: getuid(),
+            executableMatches: Self.processIdentifiers(executablePath:userIdentifier:)
+        )
+        guard let process else {
+            _ = unavailable("Device Hub's process identifier could not be resolved")
+            return nil
+        }
+        return process
+    }
+
     private func runningDeviceHubs() -> [NSRunningApplication] {
         NSRunningApplication
             .runningApplications(withBundleIdentifier: Self.bundleIdentifier)
@@ -190,30 +217,11 @@ final class DeviceHubKeyboardBridge {
             }
     }
 
-    /// Resolve the Device Hub process for a new key sequence. The process
-    /// table is scanned only when NSRunningApplication reports no usable pid.
-    private static func processIdentity(of application: NSRunningApplication) -> DeviceHubProcessIdentity? {
-        guard let executablePath = application.executableURL?.resolvingSymlinksInPath().path else { return nil }
-        let userIdentifier = getuid()
-        let processIdentifier = DeviceHubProcessResolver.resolve(
-            reportedProcessIdentifier: application.processIdentifier,
-            executableMatches: { processIdentifiers(executablePath: executablePath, userIdentifier: userIdentifier) }
-        )
-        guard let processIdentifier else { return nil }
-        let process = DeviceHubProcessIdentity(
-            processIdentifier: processIdentifier,
-            executablePath: executablePath,
-            userIdentifier: userIdentifier
-        )
-        return isRunning(process) ? process : nil
-    }
-
-    /// One direct lookup of the latched pid: constant cost per key.
-    private static func isRunning(_ process: DeviceHubProcessIdentity) -> Bool {
-        let observed = observe(processIdentifier: process.processIdentifier)
-        return process.isSameProcess(
-            observedExecutablePath: observed?.executablePath,
-            observedUserIdentifier: observed?.userIdentifier
+    /// Constant cost per key: one LaunchServices query or one pid lookup.
+    private func isRunning(_ process: DeviceHubProcessIdentity) -> Bool {
+        process.isRunning(
+            reportedProcessIdentifiers: { runningDeviceHubs().map(\.processIdentifier) },
+            observe: Self.observe(processIdentifier:)
         )
     }
 
@@ -314,6 +322,7 @@ final class DeviceHubKeyboardBridge {
         return false
     }
 
+    /// Ends the key sequence. The process latch is kept for the next one.
     private func resetSequence() {
         activeTarget = nil
         pressedUsages.removeAll()
