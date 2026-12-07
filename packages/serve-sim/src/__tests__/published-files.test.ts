@@ -2,11 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "fs";
 import { dirname, join, relative, resolve } from "path";
 
-// `exports` points TypeScript consumers at raw `src/*.ts` files (e.g. the
-// `./middleware` types entry), so every module those files import —
-// transitively — has to ship in the npm tarball. Otherwise consumers get
-// "Cannot find module './max-bitrate'" when type-checking against the
-// published package, even though the repo checkout resolves fine.
+// `exports` points consumers at raw `src/*.ts` files (the `./state` import
+// entry), so every module those files import — transitively — has to ship in
+// the npm tarball. Otherwise consumers get "Cannot find module
+// './max-bitrate'" against the published package, even though the repo
+// checkout resolves fine.
 
 const PKG_DIR = join(import.meta.dir, "../..");
 const pkg = JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf-8"));
@@ -54,7 +54,7 @@ function isPublished(file: string): boolean {
 
 describe("published files", () => {
   test("exports reference at least one src entry", () => {
-    expect(srcEntries()).toContain("src/middleware.ts");
+    expect(srcEntries()).toContain("src/state.ts");
   });
 
   test("every src module reachable from an exported .ts entry is in `files`", () => {
