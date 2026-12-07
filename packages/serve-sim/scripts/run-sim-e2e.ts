@@ -63,9 +63,29 @@ function timed<T extends ReturnType<typeof spawnSync>>(step: string, run: () => 
 }
 
 /** `simctl list devices -j` output, or undefined if simctl failed. */
-function listDevices(): string | undefined {
-  const list = spawnSync("xcrun", ["simctl", "list", "devices", "-j"], { encoding: "utf-8", timeout: 30_000 });
+function listDevices(timeoutMs = 30_000): string | undefined {
+  const list = spawnSync("xcrun", ["simctl", "list", "devices", "-j"], { encoding: "utf-8", timeout: timeoutMs });
   return list.status === 0 ? list.stdout : undefined;
+}
+
+/**
+ * `listDevices()`, retried 2s apart up to `attempts` times. On the macos-26
+ * runner, once bootstatus is killed at 60s the host is often briefly starved
+ * and the next `simctl list` fails too, which skipped a retry the readiness
+ * probe could have saved ("state unknown (simctl list failed)").
+ */
+function listDevicesRetrying(attempts = 4): string | undefined {
+  const start = Date.now();
+  for (let attempt = 1; ; attempt++) {
+    const list = listDevices(attempt === 1 ? 30_000 : 8_000);
+    if (list !== undefined || attempt >= attempts) {
+      if (attempt > 1) console.warn(`simctl list ${list === undefined ? "still failing" : "succeeded"} after ${attempt} attempts, ${Date.now() - start}ms`);
+      return list;
+    }
+    console.warn(`simctl list failed (attempt ${attempt}/${attempts}); retrying in 2s`);
+    // Sleep in-process: spawning `sleep` would stall on the same starved host.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_000);
+  }
 }
 
 /**
@@ -124,7 +144,7 @@ function rebootSimulator(): boolean {
     timeout: 60_000,
   }));
   if (bootstatus.status !== 0) {
-    const listJson = listDevices();
+    const listJson = listDevicesRetrying();
     const failure = `simctl bootstatus ${udid} failed (status ${bootstatus.status}, signal ${bootstatus.signal})`;
     if (bootstatusOutcome(bootstatus.status, listJson, udid) !== "probe") {
       console.error(`${failure}; skipping retry (${simulatorState(listJson)})`);

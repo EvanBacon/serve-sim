@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "child_process";
-import { existsSync } from "fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
+import { tmpdir } from "os";
 import { join } from "path";
 
 /**
@@ -117,6 +118,30 @@ function timeline(attempts: ReadonlyArray<{ at: number; r: TapResult }>, since: 
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Runs in a sibling process (`process.execPath -e`): spawnSyncs `xcrun
+ * <SIMCTL_ARGS>` and, as soon as it returns, writes its start/exit wall-clock
+ * times to STAMP_PATH (tmp + rename, so a reader never sees a partial file).
+ */
+const SHUTDOWN_STAMPER = `
+const { spawnSync } = require("child_process");
+const { writeFileSync, renameSync } = require("fs");
+const startAt = Date.now();
+const r = spawnSync("xcrun", JSON.parse(process.env.SIMCTL_ARGS), { stdio: "ignore" });
+const exitAt = Date.now();
+const out = process.env.STAMP_PATH;
+try {
+  writeFileSync(out + ".tmp", JSON.stringify({ startAt, exitAt, status: r.error ? String(r.error) : r.status }));
+  renameSync(out + ".tmp", out);
+} catch (e) { console.error("stamp write failed: " + e); process.exit(1); }
+`;
+
+interface ShutdownStamp { startAt: number; exitAt: number; status: number | string | null }
+
+function readShutdownStamp(path: string): ShutdownStamp | undefined {
+  try { return JSON.parse(readFileSync(path, "utf-8")) as ShutdownStamp; } catch { return undefined; }
+}
+
 /** Boot and wait. No `bootstatus -b`: on Xcode 27 it can stay blocked once Booted. */
 function bootAndWait(): void {
   const started = Date.now();
@@ -133,6 +158,41 @@ function bootAndWait(): void {
       `simctl boot took ${booted - started}ms, exit ${boot.status}: ${(boot.stderr ?? "").trim()}\n` +
       `bootstatus output:\n${status.stdout ?? ""}${status.stderr ?? ""}`,
   );
+}
+
+/** A spawn this fast means the host is launching processes normally again. */
+const SPAWN_READY_MS = 1_500;
+/** Give up waiting and start the clock anyway after this long. */
+const SPAWN_READY_CAP_MS = 90_000;
+
+/**
+ * Wait until a bare `node -e ""` launches and exits within SPAWN_READY_MS.
+ * On the macos-26 runner a simulator boot starves new processes for ~60s:
+ * tap CLIs were killed at 8s before printing their first debug line, while
+ * the server logged nothing and its event loop stalled once for 1.4s (#248).
+ * This only waits on the host; it never touches serve-sim, so it can't hide
+ * a server that refuses or drops input.
+ */
+function waitForSpawnReady(): { waitedMs: number; probes: number; lastMs: number; last: string; ready: boolean } {
+  const started = Date.now();
+  let probes = 0;
+  let lastMs = 0;
+  let last = "";
+  while (true) {
+    const t = Date.now();
+    // Never let one probe run past the cap.
+    const timeout = Math.max(1_000, Math.min(10_000, SPAWN_READY_CAP_MS - (t - started)));
+    const r = spawnSync("node", ["-e", ""], { stdio: "ignore", timeout });
+    lastMs = Date.now() - t;
+    probes += 1;
+    last = r.error ? String(r.error) : `exit ${r.status}${r.signal ? ` (${r.signal})` : ""}`;
+    const result = (ready: boolean) => ({ waitedMs: Date.now() - started, probes, lastMs, last, ready });
+    if (r.status === 0 && lastMs <= SPAWN_READY_MS) return result(true);
+    if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return result(false);
+    if (Date.now() - started >= SPAWN_READY_CAP_MS) return result(false);
+    // Sleep in-process: spawning `sleep` would stall on the same starved host.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+  }
 }
 
 async function tapUntilOk(timeoutMs: number): Promise<TapResult & { timeline: string }> {
@@ -180,40 +240,110 @@ describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>
     bootAndWait();
   }, 180_000);
 
+  /** How long after `simctl shutdown` exits its first nack may arrive (event-loop/CLI slop). */
+  const SHUTDOWN_NACK_MARGIN_MS = 2_000;
+  /** Stop polling this long after issuing `simctl shutdown`, even if it never exits. */
+  const SHUTDOWN_WAIT_CAP_MS = 30_000;
+
   test("tap fails with an undelivered error shortly after shutdown, while the server is up", async () => {
-    // A correct drop must nack (not the old 7s fire-and-forget ack). The
-    // CLI wall time on a loaded macos-26 runner can be ~4s during
-    // shutdown even when the injector drops immediately, so the bound is
-    // 6s — still under the old 7s success window, and a hung actor fails
-    // this sooner via "no delivery confirmation" (4s) instead of
-    // "could not deliver".
+    // A correct drop must nack (not the old 7s fire-and-forget ack), and
+    // must do so by the time the device is down. On macos-26 CI `simctl
+    // shutdown` itself takes 6.2-7.3s: the first taps still succeed (device
+    // still Booted), the next blocks on the CoreSimulator lock and nacks
+    // ("simulator is Shutdown") as shutdown finishes, 12-22ms before it
+    // exits. So the bound is measured from shutdown's exit, not its issue:
+    // the first nack must land within SHUTDOWN_NACK_MARGIN_MS of it. A hung
+    // CLI (killed at 8s, or "no delivery confirmation") still fails on the
+    // "could not deliver" check, and a nack long after exit fails the bound.
     expect(tap().status).toBe(0);
 
-    const shutdown = spawn("xcrun", simctl("shutdown", udid!), { stdio: "ignore" });
-    const issued = Date.now();
-    const shutdownExit = new Promise<number>((r) => shutdown.on("exit", () => r(Date.now())));
-    let failure: { afterMs: number; stderr: string } | undefined;
-    const attempts: Array<{ at: number; r: TapResult }> = [];
-    while (Date.now() - issued < 6_000) {
-      const r = tap();
-      attempts.push({ at: Date.now(), r });
-      if (r.status !== 0) { failure = { afterMs: Date.now() - issued, stderr: withHangContext(r) }; break; }
-    }
-    const shutdownMs = (await shutdownExit) - issued;
-    const context = () => `simctl shutdown exited at +${shutdownMs}ms\n${timeline(attempts, issued)}\n${serverLog}`;
+    // Why a sibling process: tap() is spawnSync and blocks this event loop, so
+    // a shutdown.on("exit") handler only runs after the in-flight tap returns.
+    // The nacking tap is usually the one in flight when shutdown exits, so a
+    // handler-stamped exit always lands after the nack and the bound can't
+    // fail. The sibling's event loop is free: it stamps Date.now() (same wall
+    // clock as ours) the moment simctl returns. "Shutdown exits during the
+    // nacking tap, nack ~7s later" (tap at +6.9s, exit +7.0s, nack +14.5s)
+    // must fail the bound below.
+    const stampDir = mkdtempSync(join(tmpdir(), "serve-sim-shutdown-stamp-"));
+    try {
+      const stampPath = join(stampDir, "exit.json");
+      const issued = Date.now();
+      const sibling = spawn(process.execPath, ["-e", SHUTDOWN_STAMPER], {
+        stdio: ["ignore", "ignore", "pipe"],
+        env: { ...process.env, STAMP_PATH: stampPath, SIMCTL_ARGS: JSON.stringify(simctl("shutdown", udid!)) },
+      });
+      let siblingStderr = "";
+      sibling.stderr!.on("data", (d) => { siblingStderr += d; });
+      let siblingExited = false;
+      sibling.on("exit", () => { siblingExited = true; });
 
-    if (!failure) throw new Error(`every tap in the 6s after \`simctl shutdown\` exited 0\n${context()}`);
-    expect(failure.stderr, `first undelivered tap at ${failure.afterMs}ms\n${failure.stderr}\n${context()}`).toContain("could not deliver the tap");
-    expect(failure.afterMs, `first undelivered tap at ${failure.afterMs}ms (stderr: ${failure.stderr})\n${context()}`).toBeLessThan(6_000);
-    // The injector refused the tap, so the server was answering.
-    expect(failure.stderr).not.toContain(NO_SERVER);
+      const attempts: Array<{ at: number; r: TapResult }> = [];
+      let stamp: ShutdownStamp | undefined;
+      // When this process first saw the stamp, and after which tap. A large
+      // gap from stamp.exitAt is the event-loop delay the stamp avoids.
+      let noticedAt: number | undefined;
+      let noticedAfterTap: number | undefined;
+      const pollStamp = () => {
+        if (stamp) return;
+        stamp = readShutdownStamp(stampPath);
+        if (stamp) { noticedAt = Date.now(); noticedAfterTap = attempts.length; }
+      };
+
+      let failure: { afterMs: number; stderr: string } | undefined;
+      while (true) {
+        const r = tap();
+        const at = Date.now();
+        attempts.push({ at, r });
+        pollStamp();
+        if (r.status !== 0) { failure = { afterMs: at - issued, stderr: withHangContext(r) }; break; }
+        if (stamp && Date.now() - stamp.exitAt > SHUTDOWN_NACK_MARGIN_MS) break;
+        if (Date.now() - issued >= SHUTDOWN_WAIT_CAP_MS) break;
+      }
+      // A nack can land just before shutdown exits; wait for the stamp, within the cap.
+      while (!stamp && Date.now() - issued < SHUTDOWN_WAIT_CAP_MS) {
+        const exitedBefore = siblingExited;
+        await sleep(50);
+        pollStamp();
+        if (exitedBefore && !stamp) break; // sibling died without stamping
+      }
+
+      const shutdownMs = stamp ? stamp.exitAt - issued : undefined;
+      const exitLine = !stamp
+        ? `simctl shutdown exit not stamped ${Date.now() - issued}ms after issue (cap ${SHUTDOWN_WAIT_CAP_MS}ms; ` +
+          `stamper ${siblingExited ? `exited ${sibling.exitCode ?? sibling.signalCode}` : "still running"}` +
+          `${siblingStderr.trim() ? `: ${siblingStderr.trim()}` : ""})`
+        : `simctl shutdown issued-to-stamped-exit ${shutdownMs}ms (status ${stamp.status}; ` +
+          `simctl started +${stamp.startAt - issued}ms; stamp noticed +${noticedAt! - issued}ms, ` +
+          `${noticedAt! - stamp.exitAt}ms after exit, after tap #${noticedAfterTap})`;
+      const nackLine = failure == null
+        ? "no nack"
+        : `first nack at +${failure.afterMs}ms` +
+          (shutdownMs == null ? "" : `, delta ${failure.afterMs - shutdownMs >= 0 ? "+" : ""}${failure.afterMs - shutdownMs}ms vs stamped exit`) +
+          ` (margin ${SHUTDOWN_NACK_MARGIN_MS}ms)`;
+      const tapLog = timeline(attempts, issued);
+      console.log(`hid e2e shutdown: ${exitLine}; ${nackLine}\n${tapLog}`);
+      const context = () => `${exitLine}; ${nackLine}\n${tapLog}\n${serverLog}`;
+
+      if (!failure) throw new Error(`no tap nacked after \`simctl shutdown\` before polling stopped\n${context()}`);
+      expect(failure.stderr, `first undelivered tap at ${failure.afterMs}ms\n${failure.stderr}\n${context()}`).toContain("could not deliver the tap");
+      if (shutdownMs == null) throw new Error(`\`simctl shutdown\` exit was never stamped, so the nack bound can't be checked\n${context()}`);
+      expect(
+        failure.afterMs,
+        `first undelivered tap ${failure.afterMs - shutdownMs}ms after \`simctl shutdown\` exited (margin ${SHUTDOWN_NACK_MARGIN_MS}ms; stderr: ${failure.stderr})\n${context()}`,
+      ).toBeLessThanOrEqual(shutdownMs + SHUTDOWN_NACK_MARGIN_MS);
+      // The injector refused the tap, so the server was answering.
+      expect(failure.stderr).not.toContain(NO_SERVER);
+    } finally {
+      rmSync(stampDir, { recursive: true, force: true });
+    }
     expect(server!.exitCode).toBeNull();
     // It still answers once the device is fully down.
     const down = tap();
     expect(down.status).not.toBe(0);
     expect(down.stderr, withHangContext(down)).toContain("could not deliver the tap");
     expect(down.stderr).not.toContain(NO_SERVER);
-  }, 60_000);
+  }, 8_000 + SHUTDOWN_WAIT_CAP_MS + 40_000);
 
   test("after simctl boot, input is acked again well before the 30s not-ready limit", async () => {
     // Don't wait for bootstatus: the not-ready window used to refuse every
@@ -239,6 +369,15 @@ describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>
     const bootIssued = Date.now();
     spawnSync("xcrun", simctl("boot", udid!), { stdio: "ignore" });
     const bootReturnedMs = Date.now() - bootIssued;
+    // The 90s budget is for serve-sim, not for a host too starved to start
+    // the tap CLI, so it starts once processes launch normally again.
+    const spawnReady = waitForSpawnReady();
+    const spawnLine = `spawn-readiness probe ${spawnReady.ready ? "ready" : "not ready"} ` +
+      `after ${spawnReady.waitedMs}ms (${spawnReady.probes} probes, last ${spawnReady.lastMs}ms, ${spawnReady.last})`;
+    console.log(`hid e2e post-boot: ${spawnLine}`);
+    if (spawnReady.waitedMs > 5_000 || !spawnReady.ready) {
+      console.log(`::warning title=hid e2e host starved after boot::${spawnLine}`);
+    }
     let firstOkAt: number | undefined;
     let lastFail = "";
     let lastTap: TapResult | undefined;
@@ -263,7 +402,7 @@ describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>
     }
     if (firstOkAt == null) {
       throw new Error(
-        `no successful tap within 90s of simctl boot (boot returned at +${bootReturnedMs}ms; device now ${deviceState()}; ` +
+        `no successful tap within 90s of spawn readiness (boot returned at +${bootReturnedMs}ms; ${spawnLine}; device now ${deviceState()}; ` +
           `first not-ready log ${notReadyAt == null ? "never" : `at +${notReadyAt - bootIssued}ms`}; guest ${guestBootPhase()})\n` +
           `${lastFail}${lastTap?.hung ? `\n[test] at failure: ${hangContext()}` : ""}\n${timeline(attempts, bootIssued)}\n${serverLog.slice(logAtStart)}`,
       );
@@ -273,14 +412,16 @@ describeIfOptedIn(`HID input across simctl shutdown + boot (${udid ?? "<skipped>
         `${notReadyAt == null ? "never" : `+${notReadyAt - bootIssued}ms`}, first ok tap +${firstOkAt - bootIssued}ms ` +
         `after ${attempts.length} taps`,
     );
-    if (notReadyAt != null) {
+    if (notReadyAt == null) {
+      console.log("hid e2e post-boot: no not-ready log before the first ok tap, so the 20s not-ready bound was not exercised");
+    } else {
       expect(
         firstOkAt - notReadyAt,
         `first ok tap ${firstOkAt - notReadyAt}ms after the first not-ready log\n${timeline(attempts, bootIssued)}`,
       ).toBeLessThan(20_000);
     }
     expect(server!.exitCode).toBeNull();
-  }, 150_000);
+  }, 150_000 + SPAWN_READY_CAP_MS + 10_000);
 
   const LANDS_TIMEOUT_MS = 180_000;
   test("after the same simulator boots again, a tap on the guest lands", async () => {

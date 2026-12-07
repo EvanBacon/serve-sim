@@ -262,6 +262,70 @@ describe("DeviceSession capture lifecycle", () => {
     session.close();
   });
 
+  for (const endpoint of ["mjpeg", "avcc"] as const) {
+    test(`a slow ${endpoint} viewer receives intact frames although the native buffer is reused`, async () => {
+      // The addon reuses one buffer per subscription and overwrites it for
+      // the next frame as soon as the callback resolves.
+      const nativeBuffer = new Uint8Array(64);
+      let onFrame!: (frame: { data: Uint8Array; width: number; height: number; isDescription: boolean; isKeyframe: boolean }) => Promise<void>;
+      const session = new DeviceSession("TEST-UDID", dependencies({
+        subscribeMjpeg: async (callback) => { onFrame = callback as typeof onFrame; return () => {}; },
+        subscribeAvcc: async (callback) => { onFrame = callback; return () => {}; },
+      }));
+      await session.start();
+
+      const response = new SlowSocketServerResponse();
+      if (endpoint === "mjpeg") session.handleMjpeg({ url: "/stream.mjpeg" } as IncomingMessage, response as unknown as ServerResponse);
+      else session.handleAvcc({} as IncomingMessage, response as unknown as ServerResponse);
+      await waitFor(() => onFrame != null);
+
+      let produced = false;
+      const producer = (async () => {
+        for (let frame = 1; frame <= 3; frame++) {
+          nativeBuffer.fill(frame);
+          await onFrame({ data: nativeBuffer, width: 10, height: 20, isDescription: false, isKeyframe: true });
+        }
+        produced = true;
+      })();
+      // The socket drains only on later event-loop turns.
+      const deadline = Date.now() + 1_000;
+      while (!produced && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        response.flush();
+      }
+      await producer;
+      response.flush();
+
+      const wire = Buffer.concat(response.wire);
+      for (let frame = 1; frame <= 3; frame++) {
+        expect(wire.includes(Buffer.alloc(64, frame))).toBe(true);
+      }
+      response.destroy();
+      session.close();
+    });
+  }
+
+  test("a viewer whose socket closes mid-write releases the native frame callback", async () => {
+    let onFrame!: (frame: { data: Uint8Array; width: number; height: number; isDescription: boolean; isKeyframe: boolean }) => Promise<void>;
+    const session = new DeviceSession("TEST-UDID", dependencies({
+      subscribeAvcc: async (callback) => { onFrame = callback; return () => {}; },
+    }));
+    await session.start();
+    const response = new SlowSocketServerResponse();
+    session.handleAvcc({} as IncomingMessage, response as unknown as ServerResponse);
+    await waitFor(() => onFrame != null);
+
+    let settled = false;
+    const delivery = onFrame({ data: new Uint8Array(8), width: 10, height: 20, isDescription: false, isKeyframe: true })
+      .then(() => { settled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(settled).toBe(false); // still queued by reference: must not be released yet
+    response.destroy(); // never flushed: the write callback never fires
+    await delivery;
+    expect(settled).toBe(true);
+    session.close();
+  });
+
   test("closing a session terminates active streams and unsubscribes them", async () => {
     const callbacks: Array<(frame: { data: Uint8Array; width: number; height: number }) => Promise<void>> = [];
     const unsubscribed: string[] = [];
@@ -375,9 +439,10 @@ class FakeServerResponse extends EventEmitter {
     return this;
   }
 
-  write(chunk: Uint8Array | string): boolean {
+  write(chunk: Uint8Array | string, callback?: (error?: Error | null) => void): boolean {
     const buffer = Buffer.from(chunk);
     this.chunks.push(buffer);
+    if (callback) process.nextTick(callback);
     const accepted = this.onWrite?.(buffer);
     if (accepted != null) return accepted;
     return !this.writableNeedDrain;
@@ -394,6 +459,33 @@ class FakeServerResponse extends EventEmitter {
     this.destroyed = true;
     this.emit("close");
     return this;
+  }
+}
+
+/**
+ * Models Node's socket write queue: `write()` accepts every chunk (a large
+ * highWaterMark, as in runtime.ts) but keeps it BY REFERENCE until `flush()`
+ * hands it to the "kernel", which is when write callbacks fire.
+ */
+class SlowSocketServerResponse extends FakeServerResponse {
+  private queued: Array<{ chunk: Uint8Array; callback?: (error?: Error | null) => void }> = [];
+  readonly wire: Buffer[] = [];
+
+  override write(chunk: Uint8Array | string, callback?: (error?: Error | null) => void): boolean {
+    this.queued.push({ chunk: typeof chunk === "string" ? Buffer.from(chunk) : chunk, callback });
+    return true;
+  }
+
+  flush(): void {
+    for (const { chunk, callback } of this.queued.splice(0)) {
+      this.wire.push(Buffer.from(chunk));
+      callback?.();
+    }
+  }
+
+  override destroy(): this {
+    this.queued = [];
+    return super.destroy();
   }
 }
 

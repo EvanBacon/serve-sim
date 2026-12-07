@@ -5,6 +5,7 @@ import { connect, type AddressInfo, type Socket } from "net";
 import { networkInterfaces } from "os";
 import { join } from "path";
 import WebSocket from "ws";
+import { DeviceSession, registerDeviceSessionForTests } from "../device-session";
 import { simMiddleware } from "../middleware";
 import {
   AUTH_COOKIE,
@@ -33,6 +34,41 @@ const AUTH_TOKEN = "remote-auth-token-for-tests";
 // Pinned to a device that has no state file, so the preview serves the
 // minimal empty-state config.
 const DEVICE = "00000000-0000-0000-0000-000000000000";
+// The authenticated `/stream.avcc` handshake needs a session the route can
+// open. Register one with stubbed capture/HID so it never touches the native
+// addon, simctl, or a booted simulator (CI runs on Linux).
+const STREAM_DEVICE = "00000000-0000-0000-0000-0000000000a1";
+const unregisterStreamSession = registerDeviceSessionForTests(
+  new DeviceSession(STREAM_DEVICE, {
+    capture: {
+      start: async () => {},
+      stop: async () => {},
+      subscribeMjpeg: async () => () => {},
+      subscribeAvcc: async () => () => {},
+      subscribeSize: async () => () => {},
+      snapshotJpeg: async () => null,
+      setPreferredScreenSize: async () => {},
+    },
+    hid: {
+      touch: async () => {},
+      multiTouch: async () => {},
+      button: async () => {},
+      buttonHid: async () => {},
+      key: async () => {},
+      scroll: async () => {},
+      digitalCrown: async () => {},
+      orientation: async () => false,
+      memoryWarning: async () => {},
+      softwareKeyboard: async () => {},
+      caDebug: async () => false,
+      hardwareKeyboard: async () => false,
+      pose: async () => false,
+      hinge: async () => false,
+    },
+    readDeviceHubInputShadowed: async () => null,
+    rollingBuffer: null,
+  }),
+);
 const PROXY = { "X-Forwarded-For": "203.0.113.7", "X-Forwarded-Proto": "https" };
 
 interface Res { status: number; headers: Record<string, string | string[] | undefined>; body: string }
@@ -267,6 +303,7 @@ function closeServer(server: Server | undefined): Promise<void> {
 
 afterAll(async () => {
   await Promise.all([closeServer(withToken?.server), closeServer(noToken?.server)]);
+  unregisterStreamSession();
 });
 
 const bearer = { Authorization: `Bearer ${AUTH_TOKEN}` };
@@ -323,6 +360,75 @@ describe("request trust classification", () => {
     expect(remoteAccess({ headers: { authorization: `Bearer ${AUTH_TOKEN}` } }, AUTH_TOKEN)).toEqual({ ok: true });
     expect(remoteAccess({ headers: { cookie: `a=b; ${AUTH_COOKIE}=${authCookieValue(AUTH_TOKEN)}` } }, AUTH_TOKEN)).toEqual({ ok: true });
     expect(remoteAccess({ headers: { cookie: `${AUTH_COOKIE}=${AUTH_TOKEN}` } }, AUTH_TOKEN)).toMatchObject({ ok: false });
+  });
+});
+
+describe("requireTokenOnLoopback (tunnel / public-origin)", () => {
+  let pub: { server: Server; port: number };
+  beforeAll(async () => {
+    const middleware = simMiddleware({
+      basePath: "/",
+      execToken: EXEC_TOKEN,
+      allowExec: true,
+      device: DEVICE,
+      authToken: AUTH_TOKEN,
+      requireTokenOnLoopback: true,
+    });
+    const server = createServer((req, res) => {
+      middleware(req, res, async () => {
+        if (!res.headersSent) res.statusCode = 404;
+        res.end("Not found");
+      });
+    });
+    server.on("upgrade", (req, socket, head) => middleware.handleUpgrade(req, socket as Socket, head));
+    pub = await new Promise((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve({ server, port: (server.address() as AddressInfo).port }));
+    });
+  });
+  afterAll(() => closeServer(pub?.server));
+
+  test("loopback without the token is 401, even with a loopback Host and no forwarding headers", async () => {
+    const bare = await send(pub.port, "/api");
+    expect(bare.status).toBe(401);
+    const html = await send(pub.port, "/");
+    // GET of the page still serves the token bootstrap (HTTP 401 + HTML), not the preview.
+    expect(html.status).toBe(401);
+    expect(String(html.headers["content-type"])).toContain("text/html");
+    expect(html.body).toContain("location.hash");
+    expect(html.body).not.toContain(AUTH_TOKEN);
+    expect(html.body).not.toContain(EXEC_TOKEN);
+  });
+
+  test("loopback with the bearer token is allowed", async () => {
+    expect((await send(pub.port, "/api", { headers: bearer })).status).toBe(200);
+  });
+
+  test("loopback POST /exec with the exec token still works", async () => {
+    const r = await send(pub.port, "/exec", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${EXEC_TOKEN}`,
+        Origin: `http://127.0.0.1:${pub.port}`,
+      },
+      body: JSON.stringify({ command: "echo tunnel-exec-ok" }),
+    });
+    expect(r.status).toBe(200);
+    expect(JSON.parse(r.body).stdout.trim()).toBe("tunnel-exec-ok");
+  });
+
+  test("a proxied POST /exec is still refused even with the exec token", async () => {
+    const r = await send(pub.port, "/exec", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${EXEC_TOKEN}`,
+        Origin: `http://127.0.0.1:${pub.port}`,
+        ...PROXY,
+      },
+      body: JSON.stringify({ command: "echo should-not-run" }),
+    });
+    expect(r.status).toBe(401);
   });
 });
 
@@ -420,7 +526,7 @@ describe("grid, DevTools, and helper routes require auth remotely", () => {
   });
 
   test("DevTools and helper HTTP routes are refused remotely without the token", async () => {
-    for (const path of ["/devtools", `/helper/${DEVICE}/config`, `/helper/${DEVICE}/stream.mjpeg`, "/api/event-log", "/grid/api"]) {
+    for (const path of ["/devtools", `/helper/${DEVICE}/config`, `/helper/${DEVICE}/stream.mjpeg`, `/helper/${DEVICE}/screenshot`, "/api/event-log", "/grid/api"]) {
       expect((await send(noToken.port, path, { headers: PROXY })).status).toBe(403);
       expect((await send(withToken.port, path, { headers: PROXY })).status).toBe(401);
     }
@@ -453,9 +559,9 @@ describe("grid, DevTools, and helper routes require auth remotely", () => {
     expect((await send(withToken.port, act, { method: "POST", headers: { ...json, Origin: "http://evil.example" }, body })).status).toBe(403);
   });
 
-  test("HID and DevTools WebSocket upgrades require the token remotely and a same-origin Origin", async () => {
+  test("HID, H.264 stream, and DevTools WebSocket upgrades require the token remotely and a same-origin Origin", async () => {
     for (const port of [noToken.port, withToken.port]) {
-      for (const path of [`/helper/${DEVICE}/ws`, "/devtools/page/1"]) {
+      for (const path of [`/helper/${DEVICE}/ws`, `/helper/${DEVICE}/stream.avcc`, `/helper/stream.avcc?device=${DEVICE}`, "/devtools/page/1"]) {
         const status = await upgrade(`ws://127.0.0.1:${port}${path}`, PROXY);
         expectUpgradeRefused(status, port === noToken.port ? 403 : 401);
         expectUpgradeRefused(
@@ -470,6 +576,16 @@ describe("grid, DevTools, and helper routes require auth remotely", () => {
     expect(authed).not.toBe(401);
     expect(authed).not.toBe(403);
     expect(authed).not.toBe(-1);
+    // The stream route completes the handshake (an older server without the
+    // route answers 400 here), for both the path and `?device=` forms.
+    // Bun 1.3's node:http upgrade socket hides every status, the 101 included,
+    // and the stubbed session keeps the socket open, so there is nothing to
+    // observe there. So Node runs this node:http check and Bun relies on the
+    // front server suite below (which only runs on Bun).
+    if (!upgradeRejectionsVisible) return;
+    for (const path of [`/helper/${STREAM_DEVICE}/stream.avcc`, `/helper/stream.avcc?device=${STREAM_DEVICE}`]) {
+      expect(await upgrade(`ws://127.0.0.1:${withToken.port}${path}`, { ...PROXY, ...bearer })).toBe("open");
+    }
   });
 
   test("helper responses no longer send a wildcard CORS header", () => {
@@ -797,10 +913,20 @@ describe.skipIf(!process.versions.bun)("Bun front server shows upgrade rejection
   });
 
   test("remote-without-token and cross-origin upgrades return exact 401/403", async () => {
-    for (const path of [`/helper/${DEVICE}/ws`, "/devtools/page/1"]) {
+    for (const path of [`/helper/${DEVICE}/ws`, `/helper/${DEVICE}/stream.avcc`, "/devtools/page/1"]) {
       expect(await upgrade(`ws://127.0.0.1:${PORT_AUTH}${path}`, PROXY)).toBe(401);
       expect(await upgrade(`ws://127.0.0.1:${PORT_OPEN}${path}`, PROXY)).toBe(403);
       expect(await upgrade(`ws://127.0.0.1:${PORT_AUTH}${path}`, { Origin: "http://evil.example" })).toBe(403);
+    }
+  });
+
+  test("an authenticated H.264 stream upgrade completes the handshake", async () => {
+    // An older server without the route answers 400 and an unknown device 404;
+    // 101 proves the upgrade reached the stream handler and attached to the
+    // (stubbed) session, for both the path and `?device=` forms.
+    for (const path of [`/helper/${STREAM_DEVICE}/stream.avcc`, `/helper/stream.avcc?device=${STREAM_DEVICE}`]) {
+      expect(await upgrade(`ws://127.0.0.1:${PORT_AUTH}${path}`, { ...PROXY, ...bearer })).toBe("open");
+      expect(await upgrade(`ws://127.0.0.1:${PORT_OPEN}${path}`)).toBe("open");
     }
   });
 });

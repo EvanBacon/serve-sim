@@ -146,14 +146,20 @@ actor HIDInjector {
         }
 
 
-        // Read on every admit, with a 100ms cap. The KVC read is usually
-        // cheap, but `simctl shutdown` can hold a CoreSimulator lock for
-        // several seconds (6.3s on macos-26 CI); a synchronous read on this
-        // actor would hang the tap ack that long.
+        // Read on every admit, capped at 1s for new input and 100ms for a
+        // touch-up (sent anyway when late). The KVC read is usually cheap,
+        // but `simctl shutdown` can hold a CoreSimulator lock for several
+        // seconds (6.3s on macos-26 CI); a synchronous read on this actor
+        // would hang the tap ack that long. The longer cap for new input
+        // rides out host scheduling stalls after a fresh boot.
         let readState: () -> Int? = device.responds(to: NSSelectorFromString("state"))
             ? { (device.value(forKey: "state") as? NSNumber)?.intValue }
             : { nil }
-        let gate = HIDDeliveryGate(readState: readState, timeout: HIDDeliveryGate.stateReadTimeout)
+        let gate = HIDDeliveryGate(
+            readState: readState,
+            timeout: HIDDeliveryGate.newInputStateReadTimeout,
+            releaseTimeout: HIDDeliveryGate.stateReadTimeout
+        )
         // Thrown errors here fail setup, as before.
         let firstClient = try Self.makeHIDClient(device: device)
         let duo = duoBridge
@@ -195,7 +201,7 @@ actor HIDInjector {
     }
 
     /// Upper bound for waiting on a reconnect's `initWithDevice:`. Together
-    /// with the 100ms state-read cap this keeps a shutdown drop inside the
+    /// with the 1s state-read cap this keeps a shutdown drop inside the
     /// 6s e2e CLI bound, including startup. A still-running init is not
     /// cancelled: the next reconnecting send adopts it if it has finished.
     private static let makeClientTimeout: TimeInterval = 0.15
@@ -423,8 +429,9 @@ actor HIDInjector {
     /// Must run on `inputQueue`. Returns false when there is no HID client to
     /// send through (setup never completed), the device is no longer booted,
     /// or the HID client is not ready, so callers can report the drop.
+    /// `release` (a touch-up) is still sent when the state read times out.
     @discardableResult
-    private func rawSend(_ msg: UnsafeMutableRawPointer) -> Bool {
+    private func rawSend(_ msg: UnsafeMutableRawPointer, release: Bool = false) -> Bool {
         var handedOff = false
         let sent = channel.send({ [self] client in
             guard self.handOff(msg, to: client) else { return false }
@@ -432,7 +439,7 @@ actor HIDInjector {
             return true
         }, probe: { [self] client in
             self.sendReadinessProbe(through: client)
-        })
+        }, release: release)
         if !handedOff { free(msg) }
         return sent
     }
@@ -456,7 +463,7 @@ actor HIDInjector {
     @discardableResult
     private func rawSendTouch(type: String, x: Double, y: Double, edge: UInt32 = 0) -> Bool {
         guard let msg = touchMessage(type: type, x: x, y: y, edge: edge) else { return false }
-        return rawSend(msg)
+        return rawSend(msg, release: type == "end")
     }
 
     /// Returns whether the touch was handed to the HID client.
@@ -464,7 +471,7 @@ actor HIDInjector {
         updateTouchTarget(width: screenWidth, height: screenHeight)
         guard let msg = touchMessage(type: type, x: x, y: y, edge: edge) else { return false }
         hidLog("[hid] Sending \(type) at (\(String(format:"%.3f",x)),\(String(format:"%.3f",y)))\(edge > 0 ? " edge=\(edge)" : "")")
-        return rawSend(msg)
+        return rawSend(msg, release: type == "end")
     }
 
     func sendMultiTouch(type: String, x1: Double, y1: Double, x2: Double, y2: Double, screenWidth: Int, screenHeight: Int) -> Bool {
@@ -487,7 +494,7 @@ actor HIDInjector {
         }
 
         hidLog("[hid] Multi-touch \(type) f1=(\(String(format:"%.3f",x1)),\(String(format:"%.3f",y1))) f2=(\(String(format:"%.3f",x2)),\(String(format:"%.3f",y2)))")
-        return rawSend(rawMsg)
+        return rawSend(rawMsg, release: eventType == 2)
     }
 
     // MARK: - Button events

@@ -94,6 +94,41 @@ export interface HidSocket {
   close(): void;
 }
 
+/**
+ * One `/stream.avcc` viewer over a WebSocket (middleware.ts frames it by
+ * hand). Unlike the long GET, a WebSocket is not buffered by Cloudflare quick
+ * tunnels (cloudflared#1449). Each binary message carries exactly one AVCC
+ * envelope, in the same order as the HTTP body.
+ */
+export interface AvccMessageSocket {
+  /** Underlying socket: its drain/close/error and writable state drive backpressure and teardown. */
+  readonly stream: FlushTarget;
+  /**
+   * Send `payload` as one binary message without copying it. `flushed` fires
+   * from the socket's write callback, once the bytes reached the OS.
+   */
+  sendBinary(payload: Uint8Array, flushed?: () => void): void;
+  close(): void;
+}
+
+/**
+ * Split a native AVCC buffer into its `[len:u32][tag][payload]` envelopes
+ * (views, no copies). Trailing bytes that don't form a whole envelope are
+ * returned as one last piece so nothing is silently dropped.
+ */
+export function splitAvccEnvelopes(data: Uint8Array): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  let offset = 0;
+  while (data.length - offset >= 5) {
+    const length = ((data[offset]! << 24) | (data[offset + 1]! << 16) | (data[offset + 2]! << 8) | data[offset + 3]!) >>> 0;
+    if (length < 1 || data.length - offset - 4 < length) break;
+    out.push(data.subarray(offset, offset + 4 + length));
+    offset += 4 + length;
+  }
+  if (offset < data.length) out.push(data.subarray(offset));
+  return out;
+}
+
 // AVCC seed tag (StreamFormat.AVCCEnvelope.seedTag). description/keyframe/delta
 // envelopes are framed natively; only the on-connect JPEG seed is built here.
 const AVCC_SEED_TAG = 0x04;
@@ -213,7 +248,7 @@ const ORIENTATION_BY_NAME: Record<string, number> = {
 /**
  * Per-viewer write bookkeeping surfaced by `/api/diagnostics` (#103): tells a
  * viewer whose socket stopped draining apart from one that is still being
- * written to. Epoch ms; updated in place by `writeAndDrain`, no timers.
+ * written to. Epoch ms; updated in place by `writeAndFlush`, no timers.
  */
 type StreamWriteState = {
   openedAt: number;
@@ -221,7 +256,19 @@ type StreamWriteState = {
   lastWriteAt: number | null;
 };
 
-function waitForDrain(res: ServerResponse, state?: StreamWriteState): Promise<void> {
+/**
+ * The writable surface `writeAndFlush` needs: an HTTP response, or the raw
+ * socket under a `/stream.avcc` WebSocket.
+ */
+type FlushTarget = {
+  readonly writableEnded: boolean;
+  readonly destroyed: boolean;
+  readonly writableNeedDrain: boolean;
+  once(event: "drain" | "close" | "error", listener: () => void): unknown;
+  off(event: "drain" | "close" | "error", listener: () => void): unknown;
+};
+
+function waitForDrain(res: FlushTarget, state?: StreamWriteState): Promise<void> {
   if (res.writableEnded || res.destroyed || !res.writableNeedDrain) return Promise.resolve();
 
   if (state) state.drainWaitSince ??= Date.now();
@@ -242,17 +289,46 @@ function waitForDrain(res: ServerResponse, state?: StreamWriteState): Promise<vo
   });
 }
 
-async function writeAndDrain(
-  res: ServerResponse,
-  write: () => boolean,
+/**
+ * Write a native subscription frame and resolve only once Node has handed its
+ * bytes to the OS (the write callback), or the response closes. The addon
+ * overwrites the frame buffer as soon as the frame callback resolves, while
+ * `res.write()` queues chunks by reference and returns true until the 5 MB
+ * highWaterMark, so resolving on `accepted` let the next frame corrupt bytes
+ * a slow viewer had not been sent yet. `write` must pass `flushed` as the
+ * callback of its last `res.write()` (writes complete in order).
+ */
+async function writeAndFlush(
+  res: FlushTarget,
+  write: (flushed: () => void) => void,
   state?: StreamWriteState,
 ): Promise<boolean> {
   await waitForDrain(res, state);
   if (res.writableEnded || res.destroyed) return false;
 
-  const accepted = write();
-  if (state) state.lastWriteAt = Date.now();
-  if (!accepted || res.writableNeedDrain) await waitForDrain(res, state);
+  await new Promise<void>((resolve, reject) => {
+    const done = () => {
+      res.off("close", done);
+      res.off("error", done);
+      if (state) state.drainWaitSince = null;
+      resolve();
+    };
+    res.once("close", done);
+    res.once("error", done);
+    if (state) {
+      state.lastWriteAt = Date.now();
+      state.drainWaitSince ??= state.lastWriteAt;
+    }
+    try {
+      write(done);
+    } catch (error) {
+      res.off("close", done);
+      res.off("error", done);
+      if (state) state.drainWaitSince = null;
+      reject(error);
+    }
+  });
+  if (res.writableNeedDrain) await waitForDrain(res, state);
   return !res.writableEnded && !res.destroyed;
 }
 
@@ -413,6 +489,7 @@ export class DeviceSession {
   private hardwareKeyboardQueue: Promise<void> = Promise.resolve();
   private duoStateQueue: Promise<void> = Promise.resolve();
   private readonly streamResponses = new Set<ServerResponse>();
+  private readonly avccSockets = new Set<AvccMessageSocket>();
   private readonly mjpegWriteStates = new Map<ServerResponse, StreamWriteState>();
   private touchGestureLog?: TouchGestureLog;
   private readonly streamHealth: Record<StreamEndpoint, StreamHealth> = {
@@ -555,6 +632,9 @@ export class DeviceSession {
       this.runCleanup("stream response close", () => { res.destroy(); });
     }
     this.streamResponses.clear();
+    for (const ws of this.avccSockets) {
+      this.runCleanup("AVCC socket close", () => ws.close());
+    }
     if (this.unsubscribeMjpeg) {
       this.runCleanup("shared MJPEG unsubscribe", this.unsubscribeMjpeg);
     }
@@ -660,12 +740,21 @@ export class DeviceSession {
     }
   }
 
-  /** Write a multipart JPEG part (header + shared frame + boundary) without copying the JPEG. */
-  private writeMjpegFrame(res: ServerResponse, jpeg: Uint8Array): boolean {
-    const headerAccepted = res.write(mjpegHeader(jpeg.length));
-    const frameAccepted = res.write(jpeg);
-    const trailerAccepted = res.write(MJPEG_TRAILER);
-    return headerAccepted && frameAccepted && trailerAccepted;
+  /** One JPEG of the current screen for `GET /screenshot` (starts capture if needed). */
+  async snapshotJpeg(): Promise<Uint8Array | null> {
+    await this.start();
+    if (this.isStopped()) return null;
+    return this.seedJpeg();
+  }
+
+  /**
+   * Write a multipart JPEG part (header + shared frame + boundary) without
+   * copying the JPEG; `flushed` fires once the whole part reached the OS.
+   */
+  private writeMjpegFrame(res: ServerResponse, jpeg: Uint8Array, flushed: () => void): void {
+    res.write(mjpegHeader(jpeg.length));
+    res.write(jpeg);
+    res.write(MJPEG_TRAILER, flushed);
   }
 
   // ── HTTP handlers ────────────────────────────────────────────────────────
@@ -710,8 +799,8 @@ export class DeviceSession {
     res.once("close", () => this.mjpegWriteStates.delete(res));
 
     // The native subscriber reuses its frame buffer after this callback
-    // resolves. Keep the callback pending through HTTP backpressure so the
-    // bytes cannot be mutated before res.write consumes them. CaptureEngine's
+    // resolves. Keep the callback pending until the write callback reports the
+    // bytes reached the OS (see writeAndFlush). CaptureEngine's
     // bufferingNewest(1) policy drops stale frames on the native side while a
     // slow client drains, so this neither interleaves parts nor grows a queue.
     let writeInFlight = false;
@@ -731,7 +820,7 @@ export class DeviceSession {
       if (writeInFlight || res.writableEnded || res.destroyed) return;
       writeInFlight = true;
       try {
-        if (await writeAndDrain(res, () => this.writeMjpegFrame(res, jpeg), writeState)) {
+        if (await writeAndFlush(res, (flushed) => this.writeMjpegFrame(res, jpeg, flushed), writeState)) {
           lastSentAt = Date.now();
           this.noteStreamFrame("mjpeg");
         }
@@ -795,10 +884,81 @@ export class DeviceSession {
 
     const unsubscribe = await this.capture.subscribeAvcc(async (frame) => {
       streaming = true;
-      await writeAndDrain(res, () => res.write(frame.data));
+      // Zero-copy: hold the native buffer until the bytes reach the OS.
+      await writeAndFlush(res, (flushed) => { res.write(frame.data, flushed); });
       this.noteStreamFrame("avcc");
     });
     this.bindSubscription(res, unsubscribe);
+  }
+
+  /**
+   * `/stream.avcc` over a WebSocket: the same envelopes as {@link handleAvcc}
+   * (seed, then the subscription's description/keyframe/deltas), one per
+   * binary message. The upgrade is already authenticated and accepted.
+   *
+   * TODO(viewer-ack backpressure): the socket write callback only proves the
+   * bytes reached the local kernel; a tunnel can still queue seconds of
+   * frames. A per-N-frames client ack (skip delta encodes while more than K
+   * are unacked) would bound end-to-end latency.
+   */
+  attachAvccSocket(ws: AvccMessageSocket): void {
+    void this.serveAvccSocket(ws).catch((error) => {
+      this.streamHealth.avcc.last_error = {
+        at: new Date().toISOString(),
+        message: redactHome(error instanceof Error ? error.message : String(error)),
+      };
+      ws.close();
+    });
+  }
+
+  private async serveAvccSocket(ws: AvccMessageSocket): Promise<void> {
+    const socket = ws.stream;
+    const isClosed = () => socket.destroyed || socket.writableEnded;
+    await this.start();
+    if (isClosed()) return;
+    if (this.isStopped()) {
+      ws.close();
+      return;
+    }
+
+    this.avccSockets.add(ws);
+    this.streamHealth.avcc.open++;
+    let unsubscribe: Unsubscribe | null = null;
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      socket.off("close", cleanup);
+      socket.off("error", cleanup);
+      if (this.avccSockets.delete(ws)) this.streamHealth.avcc.open--;
+      if (unsubscribe) this.runCleanup("stream unsubscribe", unsubscribe);
+    };
+    socket.once("close", cleanup);
+    socket.once("error", cleanup);
+
+    // Same seed race as serveAvcc: drop it if H.264 got there first.
+    let streaming = false;
+    void this.seedJpeg().then((seed) => {
+      if (seed && !streaming && !closed && !isClosed()) ws.sendBinary(avccSeed(seed));
+    });
+
+    const unsub = await this.capture.subscribeAvcc(async (frame) => {
+      streaming = true;
+      if (closed) return;
+      const envelopes = splitAvccEnvelopes(frame.data);
+      if (envelopes.length === 0) return;
+      // Zero-copy: hold the native buffer until the last message's bytes
+      // reach the OS (socket writes complete in order), or the socket closes.
+      const delivered = await writeAndFlush(socket, (flushed) => {
+        envelopes.forEach((envelope, i) => ws.sendBinary(envelope, i === envelopes.length - 1 ? flushed : undefined));
+      });
+      if (delivered) this.noteStreamFrame("avcc");
+    });
+    if (closed) {
+      this.runCleanup("stream unsubscribe", unsub);
+      return;
+    }
+    unsubscribe = unsub;
   }
 
   handleConfig(_req: IncomingMessage, res: ServerResponse): void {
@@ -2082,6 +2242,21 @@ export function getDeviceSession(udid: string): DeviceSession {
     });
   }
   return session;
+}
+
+/**
+ * Test seam: serve `session` (built with injected dependencies) from the
+ * registry so routes resolve it without native capture or a booted simulator.
+ * Returns a cleanup that closes and unregisters it.
+ */
+export function registerDeviceSessionForTests(session: DeviceSession): () => void {
+  if (sessions.has(session.udid)) {
+    throw new Error(`A device session is already registered for ${session.udid}`);
+  }
+  sessions.set(session.udid, session);
+  return () => {
+    if (sessions.get(session.udid) === session) closeDeviceSession(session.udid);
+  };
 }
 
 export function closeDeviceSession(udid: string): void {
