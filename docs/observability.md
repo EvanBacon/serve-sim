@@ -10,7 +10,7 @@
 **Priority (this cycle):** error-reproduction fields first (`coord_space`,
 `orientation`/`observed_orientation`, `frame`, `remapped`/`remap_expected`,
 `source`, `screen_changed`, `hid.state`, `inject.result`, `input.shadowed`,
-`ack`), then performance timing spans as additive keys on the same entries
+`ack`, `stream.stall`, `producer_live`), then performance timing spans as additive keys on the same entries
 (`input.send_ms`, `stream.ttff_ms`, `stream.reconnect_ms`,
 `stream.producer_frame_age_ms`, `camera.helper_shutdown_ms`,
 `helper.uptime_ms`). Clipboard path for #174 follows the same pattern
@@ -20,7 +20,7 @@
 
 For silent failures (e.g. #103 infinite Connecting, #153 wrong coordinates):
 
-- `stream.stall` (bool): true when producer frames stop advancing while client is connected. Derived from existing `streamHealth`.
+- `stream.stall` (bool): true when producer frames stop advancing while client is connected. Derived from existing `streamHealth`. Highest priority for #103.
 - `producer_live` (bool): whether the native producer is still emitting.
 - `coord_space`: "display" | "native_portrait" at record time.
 - `orientation` / `observed_orientation`: from `screenConfig()` + dimension-swap observe path.
@@ -43,6 +43,8 @@ Additive millisecond keys on the same entries (no new kinds):
 - `camera.helper_shutdown_ms`, `helper.uptime_ms`.
 
 ## Maintenance notes
+
+**Maintenance (2026-12-08):** #103 remains the highest-priority silent failure (infinite Connecting on 0.1.40+). No new repros reported since last pass. Proposed `stream.stall` + `producer_live` (from existing `streamHealth`) plus omit-on-no-frame for `stream.ttff_ms` continues to be the minimal additive change that makes the hang recordable without new client ingest. Explicitly elevated `stream.stall`/`producer_live` in the priority list. Error-repro fields for input (#153, #136) and performance timing spans remain prioritized next. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
 
 **Maintenance (2026-12-07):** #103 remains the highest-priority silent failure (infinite Connecting on 0.1.40+). No new repros reported since last pass. Proposed `stream.stall` + `producer_live` (from existing `streamHealth`) plus omit-on-no-frame for `stream.ttff_ms` continues to be the minimal additive change that makes the hang recordable without new client ingest. Error-repro fields for input (#153, #136) and performance timing spans remain prioritized next. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
 
