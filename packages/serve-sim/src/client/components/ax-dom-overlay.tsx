@@ -6,7 +6,7 @@ import type { DuoProjection } from "../../duo-renderer";
 import type { StreamConfig } from "../types";
 import { duoAxFrame } from "../utils/duo-ax-frame";
 import { projectDuoRect } from "../utils/duo-projection";
-import { axElementKey } from "../utils/ax";
+import { AX_COLORS, AX_INSPECT_HINT, axElementKey } from "../utils/ax";
 import { AxTarget } from "./ax-target";
 
 export function AxDomOverlay({ projection, screenConfig }: { projection?: DuoProjection | null; screenConfig?: StreamConfig } = {}) {
@@ -25,14 +25,14 @@ export function AxDomOverlay({ projection, screenConfig }: { projection?: DuoPro
       {snapshot.elements.map((element) => {
         const key = axElementKey(element), f = element.frame;
         const polygons = projectDuoRect(projection, duoAxFrame(f, screenConfig));
-        const color = key === selectedKey ? "#60a5fa" : key === highlightedKey ? "#fbbf24" : "#34d399";
+        const color = key === selectedKey ? AX_COLORS.selected : key === highlightedKey ? AX_COLORS.highlighted : AX_COLORS.idle;
         return polygons.map((polygon, index) => <polygon key={`${key}:${index}`}
           points={polygon.map((p) => p.join(",")).join(" ")} fill={color} fillOpacity={0.15} stroke={color} strokeWidth={1} vectorEffect="non-scaling-stroke"
-          className="pointer-events-auto cursor-pointer" data-ax-key={key} role="button" tabIndex={0} aria-label={element.label || element.role || "AX element"}
+          className="pointer-events-auto cursor-crosshair" data-ax-key={key} role="button" tabIndex={0} aria-label={element.label || element.role || "AX element"}
           onPointerDown={(event) => event.stopPropagation()}
           onClick={() => setSelectedKey(key)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setSelectedKey(key); } }}
           onMouseEnter={() => setHighlightedKey(key)} onMouseLeave={() => setHighlightedKey(null)}
-        ><title>{element.label || element.role}</title></polygon>);
+        ><title>{`${element.label || element.role}\n${AX_INSPECT_HINT}`}</title></polygon>);
       })}
     </svg>;
   }
