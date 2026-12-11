@@ -110,6 +110,8 @@ Use [verification.md](verification.md) for historical validation; its earlier
   approximation drifts on partially folded displays.
   Elements crossing the hinge split across both leaves rather than spanning the
   fold as a flat rectangle. Inspection clicks do not become guest screen taps.
+  Highlights show a crosshair cursor and an inspect-only hint, and a clicked
+  highlight is selected in the AX Tree, so the mode is obvious (#79).
 
 ## Connection and screenshots
 
@@ -151,6 +153,7 @@ Relevant automated suites in `packages/serve-sim/src/__tests__`:
 | One-mode preview and pose toolbar | `duo-preview.test.ts`, `device-hinge-controls.test.tsx`, `duo-pose-buttons.test.tsx` |
 | Physical anchors, rotation, pose identity | `duo-controls-position.test.ts` |
 | Bent-screen touch mapping | `duo-projection.test.ts`, `duo-ax-frame.test.ts`, `duo-home-gesture.test.ts` |
+| AX inspect mode (cursor, hint, tree selection) | `ax-inspect-mode.test.tsx` (unit only; confirm the cursor on a device) |
 | Static-frame redraw, rotation, one-shot ≤1500 settle sharpen, lifecycle | `device-session-lifecycle.test.ts`, `duo-preview-stream.test.ts` |
 | Panel selection and screenshots | `device-displays.test.ts`, `screenshot-toast.test.tsx` |
 | Stream framing | `mjpeg-frame-parser.test.ts`, `duo-frame-parser.test.ts` |

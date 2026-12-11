@@ -1,4 +1,4 @@
-import { memo, type ReactNode } from "react";
+import { memo, useEffect, useRef, type ReactNode } from "react";
 import type { AxElement } from "../../ax-shared";
 import {
   useAxSelectionContext,
@@ -8,7 +8,9 @@ import {
   axElementKey,
   axElementsEqual,
   axNodeForElement,
+  AX_COLORS,
   isAxeUnavailable,
+  revealScrollTop,
 } from "../utils/ax";
 import { SettingSwitch } from "./setting-switch";
 
@@ -23,10 +25,27 @@ export function AxTreeTool({
   onToggleOverlay: () => void;
 }) {
   const { snapshot } = useAxSnapshotContext();
-  const { highlightedKey, setHighlightedKey } = useAxSelectionContext();
+  const { highlightedKey, selectedKey, setHighlightedKey } = useAxSelectionContext();
   const elements = snapshot?.elements ?? [];
   const axeUnavailable = isAxeUnavailable(snapshot);
   const error = snapshot?.errors?.[0] ?? null;
+  const listRef = useRef<HTMLDivElement>(null);
+  // Clicking a highlight on the stream selects it; reveal it in the list. Only
+  // on a selection change (not on mount, e.g. reopening Tools), and only by
+  // scrolling the list itself so the Tools panel never jumps.
+  const revealedKey = useRef(selectedKey);
+  useEffect(() => {
+    if (selectedKey === revealedKey.current) return;
+    revealedKey.current = selectedKey;
+    const list = listRef.current;
+    if (!list || selectedKey == null) return;
+    const item = Array.from(list.children).find(
+      (child) => (child as HTMLElement).dataset.axKey === selectedKey,
+    );
+    if (!item) return;
+    const view = list.getBoundingClientRect();
+    list.scrollTop = revealScrollTop(list.scrollTop, view, item.getBoundingClientRect());
+  }, [selectedKey]);
   return (
     <div className={`${SECTION} px-3 py-2`}>
       <div className="flex items-center justify-between gap-2">
@@ -47,6 +66,7 @@ export function AxTreeTool({
         </AxTreeStatus>
       ) : (
         <div
+          ref={listRef}
           className="flex flex-col gap-1 mt-2 py-2 max-h-[260px] overflow-y-auto [scrollbar-width:thin]"
           role="list"
         >
@@ -58,6 +78,7 @@ export function AxTreeTool({
                 element={element}
                 index={index}
                 active={key === highlightedKey}
+                selected={key === selectedKey}
                 onHighlight={setHighlightedKey}
               />
             );
@@ -96,11 +117,13 @@ const AxTreeItem = memo(function AxTreeItem({
   element,
   index,
   active,
+  selected,
   onHighlight,
 }: {
   element: AxElement;
   index: number;
   active: boolean;
+  selected: boolean;
   onHighlight: (key: string | null) => void;
 }) {
   const key = axElementKey(element);
@@ -115,6 +138,7 @@ const AxTreeItem = memo(function AxTreeItem({
   return (
     <div
       role="listitem"
+      aria-current={selected ? "true" : undefined}
       tabIndex={0}
       data-ax-key={key}
       title={itemTitle}
@@ -122,7 +146,8 @@ const AxTreeItem = memo(function AxTreeItem({
       onMouseLeave={() => onHighlight(null)}
       onFocus={() => onHighlight(key)}
       onBlur={() => onHighlight(null)}
-      className={`flex items-center justify-between gap-2 rounded-md py-1 px-0.5 min-w-0 ${active ? "bg-ink/[0.06]" : ""}`}
+      className={`flex items-center justify-between gap-2 rounded-md py-1 px-0.5 min-w-0 ${!selected && active ? "bg-ink/[0.06]" : ""}`}
+      style={selected ? { background: AX_COLORS.selectedRow } : undefined}
     >
       <span className="flex flex-col gap-0.5 flex-1 min-w-0">
         <span className="overflow-hidden text-ellipsis whitespace-nowrap text-ink-90 text-[12px] font-medium">{element.label || element.role || "Unlabeled"}</span>
@@ -134,5 +159,6 @@ const AxTreeItem = memo(function AxTreeItem({
 }, (prev, next) =>
   prev.index === next.index &&
   prev.active === next.active &&
+  prev.selected === next.selected &&
   prev.onHighlight === next.onHighlight &&
   axElementsEqual(prev.element, next.element));

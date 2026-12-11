@@ -6,6 +6,8 @@ import {
   axElementsEqual,
   axFrameString,
   axNodeForElement,
+  AX_COLORS,
+  AX_INSPECT_HINT,
   clampAxFrameForScreen,
 } from "../utils/ax";
 
@@ -48,22 +50,22 @@ export const AxTarget = memo(function AxTarget({
       data-ax-frame={axFrameString(axNode.frame)}
       data-ax-selected={String(selected)}
       aria-label={element.label || summary}
-      title={summary}
+      title={`${summary}\n${AX_INSPECT_HINT}`}
       onClick={() => onSelect(key)}
       onMouseEnter={() => onHighlight(key)}
       onMouseLeave={() => onHighlight(null)}
-      className="absolute box-border min-w-px min-h-px p-0 rounded-[3px] border cursor-pointer pointer-events-auto"
+      className="absolute box-border min-w-px min-h-px p-0 rounded-[3px] border cursor-crosshair pointer-events-auto"
       style={{
         left: `${(visibleFrame.x / screen.width) * 100}%`,
         top: `${(visibleFrame.y / screen.height) * 100}%`,
         width: `${(visibleFrame.width / screen.width) * 100}%`,
         height: `${(visibleFrame.height / screen.height) * 100}%`,
-        borderColor: selected ? "#60a5fa" : highlighted ? "#fbbf24" : "#34d399",
+        borderColor: selected ? AX_COLORS.selected : highlighted ? AX_COLORS.highlighted : AX_COLORS.idle,
         background: selected
-          ? "rgba(96,165,250,0.24)"
+          ? AX_COLORS.selectedFill
           : highlighted
-          ? "rgba(245,158,11,0.28)"
-          : "rgba(16,185,129,0.12)",
+          ? AX_COLORS.highlightedFill
+          : AX_COLORS.idleFill,
       }}
     />
   );
