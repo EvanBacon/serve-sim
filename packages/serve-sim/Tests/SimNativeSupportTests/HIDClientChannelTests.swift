@@ -319,4 +319,70 @@ final class HIDClientChannelTests: XCTestCase {
         XCTAssertEqual(logs, ["[hid] Dropping input: simulator state could not be read in time"])
         hold.lock(); stuck = false; hold.broadcast(); hold.unlock()
     }
+
+    /// Channel over a gate with HIDInjector's split budgets (scaled down):
+    /// new input waits `timeout`, a touch-up waits `releaseTimeout`.
+    private func splitBudgetChannel(
+        timeout: TimeInterval,
+        releaseTimeout: TimeInterval,
+        read: @escaping () -> Int?
+    ) -> (HIDClientChannel<FakeClient>, () -> [String]) {
+        let gate = HIDDeliveryGate(readState: read, timeout: timeout, releaseTimeout: releaseTimeout)
+        var logs: [String] = []
+        let channel = HIDClientChannel<FakeClient>(
+            gate: gate,
+            connect: { FakeClient() },
+            log: { logs.append($0) },
+            didReconnect: {},
+            now: { 0 },
+            notReadyLimit: 30,
+            notReadyProbeInterval: 0.5
+        )
+        XCTAssertTrue(channel.connect())
+        return (channel, { logs })
+    }
+
+    /// A touch-down sent through the channel gets the longer new-input
+    /// budget, so a state read delayed by a host scheduling stall (shorter
+    /// than that budget, longer than the touch-up budget) still delivers it.
+    func testATouchDownThroughTheChannelWaitsOutAStallShorterThanTheNewInputBudget() {
+        let (channel, logs) = splitBudgetChannel(timeout: 2, releaseTimeout: 0.05) {
+            Thread.sleep(forTimeInterval: 0.25)
+            return 3
+        }
+        var sent: [String] = []
+        let started = Date()
+        XCTAssertTrue(channel.send { _ in sent.append("begin"); return true })
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.2)
+        XCTAssertEqual(sent, ["begin"])
+        XCTAssertEqual(logs(), [])
+    }
+
+    /// Home's SpringBoard relaunch and Duo-helper keys run through `gated`.
+    /// They are new input, not a release: a stuck state read must drop them
+    /// (after the new-input budget) instead of running them like a touch-up.
+    func testAGatedButtonOnAStuckStateReadIsDroppedNotRunLikeATouchUp() async {
+        let hold = NSCondition()
+        var stuck = true
+        let (channel, logs) = splitBudgetChannel(timeout: 0.15, releaseTimeout: 0.02) {
+            hold.lock()
+            while stuck { hold.wait() }
+            hold.unlock()
+            return 3
+        }
+        var ran = false
+        let started = Date()
+        let admitted = await channel.gated { ran = true; return true }
+        let waited = Date().timeIntervalSince(started)
+        XCTAssertFalse(admitted)
+        XCTAssertFalse(ran)
+        // It waited the new-input budget, not the touch-up one.
+        XCTAssertGreaterThanOrEqual(waited, 0.12)
+        XCTAssertEqual(logs(), ["[hid] Dropping input: simulator state could not be read in time"])
+        // A touch-up on the same stuck read is still handed to the client.
+        var sent: [String] = []
+        XCTAssertTrue(channel.send({ _ in sent.append("end"); return true }, release: true))
+        XCTAssertEqual(sent, ["end"])
+        hold.lock(); stuck = false; hold.broadcast(); hold.unlock()
+    }
 }
