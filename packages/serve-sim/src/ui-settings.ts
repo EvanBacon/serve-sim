@@ -80,18 +80,29 @@ export const UI_OPTIONS: Record<string, UiOptionSpec> = {
 };
 
 /**
+ * Connect Hardware Keyboard (⌘⇧K). Not in UI_OPTIONS: it's served by the
+ * preview's device session rather than simctl / the ax helper, so only the
+ * preview's `ui` request knows it.
+ */
+export const HARDWARE_KEYBOARD_OPTION = "hardware-keyboard";
+
+/** "on" / "off" for the usual on/off synonyms, or null. */
+export function normalizeToggleValue(value: string): "on" | "off" | null {
+  const v = value.toLowerCase();
+  if (ON_SYNONYMS.has(v)) return "on";
+  if (OFF_SYNONYMS.has(v)) return "off";
+  return null;
+}
+
+/**
  * Map a user-supplied value onto its canonical form for the option, or null
  * when the value isn't valid. Toggles accept the usual on/off synonyms.
  */
 export function normalizeUiValue(option: string, value: string): string | null {
   const spec = UI_OPTIONS[option];
   if (!spec) return null;
+  if (spec.toggle) return normalizeToggleValue(value);
   const v = value.toLowerCase();
-  if (spec.toggle) {
-    if (ON_SYNONYMS.has(v)) return "on";
-    if (OFF_SYNONYMS.has(v)) return "off";
-    return null;
-  }
   const aliased = spec.aliases?.[v] ?? v;
   if (spec.values.includes(aliased)) return aliased;
   if (spec.extraValues?.includes(aliased)) return aliased;

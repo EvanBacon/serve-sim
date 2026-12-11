@@ -209,6 +209,9 @@ function newTouchGesture(payload: { x: number; y: number; edge?: number }): Touc
 
 // One AX dump takes ~0.4 s; past this, fall back rather than stall the toggle.
 const SOFTWARE_KEYBOARD_PROBE_TIMEOUT_MS = 2_000;
+// How long a settings-panel status read waits for the settled hardware-keyboard
+// state before answering with the no-AX guess (see hardwareKeyboardEstimate).
+const HARDWARE_KEYBOARD_ESTIMATE_BUDGET_MS = 250;
 
 async function probeSoftwareKeyboardVisible(udid: string): Promise<boolean | null> {
   try {
@@ -1693,33 +1696,12 @@ export class DeviceSession {
         this.recordHidEvent(tag, {});
         this.hid.softwareKeyboard();
         break;
-      case 0x0f: {
+      case 0x0f:
         // Serialized so rapid presses each toggle from the settled state.
-        // A same-boot explicit value flips. Otherwise: software keyboard
-        // visible -> connect (hides it); hidden -> disconnect (lets it show).
-        // If AX can't tell, assume forwarded typing implicitly connected.
-        const state = this.dependencies?.hardwareKeyboardState ?? {
-          read: (udid: string) => readHardwareKeyboardState(udid),
-          write: (udid: string, enabled: boolean) => writeHardwareKeyboardState(udid, enabled),
-        };
-        const probe = this.dependencies?.softwareKeyboardVisible ?? probeSoftwareKeyboardVisible;
-        const toggle = this.hardwareKeyboardQueue.then(async () => {
-          const saved = state.read(this.udid);
-          let next: boolean;
-          if (saved != null) {
-            next = !saved;
-          } else {
-            const visible = await withTimeout(probe(this.udid), SOFTWARE_KEYBOARD_PROBE_TIMEOUT_MS).catch(() => null);
-            next = visible ?? !this.forwardedTypingKey;
-          }
-          if (!await this.hid.hardwareKeyboard(next)) return;
-          state.write(this.udid, next);
-          this.recordHidEvent(tag, { enabled: next });
+        await this.enqueueHardwareKeyboard(async () => {
+          await this.applyHardwareKeyboard(!await this.resolveHardwareKeyboard());
         });
-        this.hardwareKeyboardQueue = toggle.catch(() => {});
-        await toggle;
         break;
-      }
       case 0x0d: {
         const m = json<{ width?: number; height?: number }>();
         if (!m) break;
@@ -1894,6 +1876,61 @@ export class DeviceSession {
       this.eventLogScreen(),
     );
     if (event) recordEventLogEvent(event);
+  }
+
+  // ── Hardware keyboard ────────────────────────────────────────────────────
+
+  /** Whether the hardware keyboard is connected, as best this session can tell. */
+  hardwareKeyboardEnabled(): Promise<boolean> {
+    return this.enqueueHardwareKeyboard(() => this.resolveHardwareKeyboard());
+  }
+
+  /**
+   * hardwareKeyboardEnabled(), but answered within `budgetMs`: when an AX check
+   * or a queued toggle would take longer, fall back to the saved state or, with
+   * none, the forwarded-typing guess. For status displays that must not stall;
+   * the live connect/disconnect events correct a stale guess.
+   */
+  async hardwareKeyboardEstimate(budgetMs = HARDWARE_KEYBOARD_ESTIMATE_BUDGET_MS): Promise<boolean> {
+    const settled = await withTimeout(this.hardwareKeyboardEnabled(), budgetMs).catch(() => null);
+    return settled ?? this.hardwareKeyboardStore().read(this.udid) ?? this.forwardedTypingKey;
+  }
+
+  /** Connect or disconnect the hardware keyboard explicitly (idempotent). */
+  setHardwareKeyboard(enabled: boolean): Promise<boolean> {
+    return this.enqueueHardwareKeyboard(() => this.applyHardwareKeyboard(enabled));
+  }
+
+  private hardwareKeyboardStore() {
+    return this.dependencies?.hardwareKeyboardState ?? {
+      read: (udid: string) => readHardwareKeyboardState(udid),
+      write: (udid: string, enabled: boolean) => writeHardwareKeyboardState(udid, enabled),
+    };
+  }
+
+  /** Reads and changes run one at a time so each starts from the settled state. */
+  private enqueueHardwareKeyboard<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.hardwareKeyboardQueue.then(task);
+    this.hardwareKeyboardQueue = run.then(() => {}, () => {});
+    return run;
+  }
+
+  // A same-boot explicit value wins. Otherwise: software keyboard visible ->
+  // disconnected; hidden -> connected. If AX can't tell, assume forwarded
+  // typing implicitly connected.
+  private async resolveHardwareKeyboard(): Promise<boolean> {
+    const saved = this.hardwareKeyboardStore().read(this.udid);
+    if (saved != null) return saved;
+    const probe = this.dependencies?.softwareKeyboardVisible ?? probeSoftwareKeyboardVisible;
+    const visible = await withTimeout(probe(this.udid), SOFTWARE_KEYBOARD_PROBE_TIMEOUT_MS).catch(() => null);
+    return visible == null ? this.forwardedTypingKey : !visible;
+  }
+
+  private async applyHardwareKeyboard(enabled: boolean): Promise<boolean> {
+    if (!await this.hid.hardwareKeyboard(enabled)) return false;
+    this.hardwareKeyboardStore().write(this.udid, enabled);
+    this.recordHidEvent(0x0f, { enabled });
+    return true;
   }
 
   // ── Config ───────────────────────────────────────────────────────────────
