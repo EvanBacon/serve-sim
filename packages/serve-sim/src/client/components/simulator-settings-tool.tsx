@@ -5,8 +5,10 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { hostUiRequest } from "../utils/exec";
+import type { EventLogEntry } from "../../event-log";
+import { hostUiRequest, openHostEventStream } from "../utils/exec";
 import { parseRuntime } from "../utils/grid";
+import { simEndpoint } from "../utils/sim-endpoint";
 import { CollapsibleSection } from "./collapsible-section";
 import { Select } from "./select";
 import { SettingSwitch } from "./setting-switch";
@@ -48,6 +50,22 @@ const DEFAULT_STATE: SettingsState = {
   "reduce-transparency": "off",
   voiceover: "off",
 };
+
+// Connect Hardware Keyboard (⌘⇧K), served by the preview's device session.
+// Connected hides the on-screen keyboard; disconnected lets it appear, which
+// is the only way to type from a browser without a physical keyboard.
+// Only shown once the status reports it: absent while loading and when the
+// server has no live session to drive it.
+const HARDWARE_KEYBOARD = "hardware-keyboard";
+
+/**
+ * The event-log stream path with its replayed history cut to one entry: the
+ * switch only follows live events, so the full snapshot (re-sent on every
+ * reconnect) would be thrown away. The server's minimum limit is 1.
+ */
+export function liveOnlyEventsPath(path: string): string {
+  return `${path}${path.includes("?") ? "&" : "?"}limit=1`;
+}
 
 const SELECT_OPTIONS: Record<string, Array<{ value: string; label: string }>> = {
   appearance: [
@@ -248,6 +266,12 @@ const I = {
       <path d="M22.7344 4.17188C22.1875 4.17188 21.7188 3.97656 21.3281 3.58594C20.9375 3.19531 20.7422 2.71875 20.7422 2.15625C20.7422 1.60938 20.9375 1.14062 21.3281 0.75C21.7188 0.359375 22.1875 0.164062 22.7344 0.164062C23.2812 0.164062 23.75 0.359375 24.1406 0.75C24.5312 1.14062 24.7266 1.60938 24.7266 2.15625C24.7266 2.71875 24.5312 3.19531 24.1406 3.58594C23.75 3.97656 23.2812 4.17188 22.7344 4.17188ZM29.1094 5.20312C28.5469 5.20312 28.0703 5.00781 27.6797 4.61719C27.2891 4.22656 27.0938 3.75781 27.0938 3.21094C27.0938 2.66406 27.2891 2.19531 27.6797 1.80469C28.0703 1.39844 28.5469 1.19531 29.1094 1.19531C29.6562 1.19531 30.125 1.39844 30.5156 1.80469C30.9062 2.19531 31.1016 2.66406 31.1016 3.21094C31.1016 3.75781 30.9062 4.22656 30.5156 4.61719C30.125 5.00781 29.6562 5.20312 29.1094 5.20312ZM34.875 8.13281C34.3281 8.13281 33.8516 7.9375 33.4453 7.54688C33.0547 7.14062 32.8594 6.67188 32.8594 6.14062C32.8594 5.57812 33.0547 5.10156 33.4453 4.71094C33.8516 4.32031 34.3281 4.125 34.875 4.125C35.4219 4.125 35.8906 4.32031 36.2812 4.71094C36.6875 5.10156 36.8906 5.57812 36.8906 6.14062C36.8906 6.67188 36.6875 7.14062 36.2812 7.54688C35.8906 7.9375 35.4219 8.13281 34.875 8.13281ZM39.4453 12.6797C38.8984 12.6797 38.4219 12.4844 38.0156 12.0938C37.625 11.7031 37.4297 11.2344 37.4297 10.6875C37.4297 10.1562 37.625 9.69531 38.0156 9.30469C38.4219 8.89844 38.8984 8.69531 39.4453 8.69531C39.9922 8.69531 40.4609 8.89844 40.8516 9.30469C41.2422 9.69531 41.4375 10.1562 41.4375 10.6875C41.4375 11.2344 41.2422 11.7031 40.8516 12.0938C40.4609 12.4844 39.9922 12.6797 39.4453 12.6797ZM42.375 18.3984C41.8125 18.3984 41.3281 18.2031 40.9219 17.8125C40.5312 17.4219 40.3359 16.9531 40.3359 16.4062C40.3359 15.8438 40.5312 15.3672 40.9219 14.9766C41.3281 14.5859 41.8125 14.3906 42.375 14.3906C42.9062 14.3906 43.3672 14.5859 43.7578 14.9766C44.1641 15.3672 44.3672 15.8438 44.3672 16.4062C44.3672 16.9531 44.1641 17.4219 43.7578 17.8125C43.3672 18.2031 42.9062 18.3984 42.375 18.3984ZM43.4531 24.7969C42.9062 24.7969 42.4375 24.6016 42.0469 24.2109C41.6562 23.8203 41.4609 23.3438 41.4609 22.7812C41.4609 22.2344 41.6562 21.7656 42.0469 21.375C42.4375 20.9844 42.9062 20.7891 43.4531 20.7891C44 20.7891 44.4688 20.9844 44.8594 21.375C45.2656 21.7656 45.4688 22.2344 45.4688 22.7812C45.4688 23.3438 45.2656 23.8203 44.8594 24.2109C44.4688 24.6016 44 24.7969 43.4531 24.7969ZM42.375 31.1719C41.8125 31.1719 41.3281 30.9766 40.9219 30.5859C40.5312 30.1953 40.3359 29.7266 40.3359 29.1797C40.3359 28.6172 40.5312 28.1406 40.9219 27.75C41.3281 27.3594 41.8125 27.1641 42.375 27.1641C42.9062 27.1641 43.3672 27.3594 43.7578 27.75C44.1641 28.1406 44.3672 28.6172 44.3672 29.1797C44.3672 29.7266 44.1641 30.1953 43.7578 30.5859C43.3672 30.9766 42.9062 31.1719 42.375 31.1719ZM39.4453 36.8906C38.8984 36.8906 38.4219 36.6953 38.0156 36.3047C37.625 35.8984 37.4297 35.4219 37.4297 34.875C37.4297 34.3281 37.625 33.8594 38.0156 33.4688C38.4219 33.0625 38.8984 32.8594 39.4453 32.8594C39.9922 32.8594 40.4609 33.0625 40.8516 33.4688C41.2422 33.8594 41.4375 34.3281 41.4375 34.875C41.4375 35.4219 41.2422 35.8984 40.8516 36.3047C40.4609 36.6953 39.9922 36.8906 39.4453 36.8906ZM34.875 41.4375C34.3281 41.4375 33.8516 41.2422 33.4453 40.8516C33.0547 40.4609 32.8594 39.9922 32.8594 39.4453C32.8594 38.8984 33.0547 38.4297 33.4453 38.0391C33.8516 37.6328 34.3281 37.4297 34.875 37.4297C35.4219 37.4297 35.8906 37.6328 36.2812 38.0391C36.6875 38.4297 36.8906 38.8984 36.8906 39.4453C36.8906 39.9922 36.6875 40.4609 36.2812 40.8516C35.8906 41.2422 35.4219 41.4375 34.875 41.4375ZM29.1094 44.3672C28.5469 44.3672 28.0703 44.1641 27.6797 43.7578C27.2891 43.3672 27.0938 42.8984 27.0938 42.3516C27.0938 41.8047 27.2891 41.3359 27.6797 40.9453C28.0703 40.5547 28.5469 40.3594 29.1094 40.3594C29.6562 40.3594 30.125 40.5547 30.5156 40.9453C30.9062 41.3359 31.1016 41.8047 31.1016 42.3516C31.1016 42.8984 30.9062 43.3672 30.5156 43.7578C30.125 44.1641 29.6562 44.3672 29.1094 44.3672ZM22.7344 45.3984C22.1875 45.3984 21.7188 45.2031 21.3281 44.8125C20.9375 44.4219 20.7422 43.9531 20.7422 43.4062C20.7422 42.8438 20.9375 42.3672 21.3281 41.9766C21.7188 41.5859 22.1875 41.3906 22.7344 41.3906C23.2812 41.3906 23.75 41.5859 24.1406 41.9766C24.5312 42.3672 24.7266 42.8438 24.7266 43.4062C24.7266 43.9531 24.5312 44.4219 24.1406 44.8125C23.75 45.2031 23.2812 45.3984 22.7344 45.3984ZM16.3594 44.3672C15.8125 44.3672 15.3438 44.1641 14.9531 43.7578C14.5625 43.3672 14.3672 42.8984 14.3672 42.3516C14.3672 41.8047 14.5625 41.3359 14.9531 40.9453C15.3438 40.5547 15.8125 40.3594 16.3594 40.3594C16.9219 40.3594 17.3984 40.5547 17.7891 40.9453C18.1797 41.3359 18.375 41.8047 18.375 42.3516C18.375 42.8984 18.1797 43.3672 17.7891 43.7578C17.3984 44.1641 16.9219 44.3672 16.3594 44.3672ZM10.5703 41.4375C10.0391 41.4375 9.57031 41.2422 9.16406 40.8516C8.77344 40.4609 8.57812 39.9922 8.57812 39.4453C8.57812 38.8984 8.77344 38.4297 9.16406 38.0391C9.57031 37.6328 10.0391 37.4297 10.5703 37.4297C11.1328 37.4297 11.6094 37.6328 12 38.0391C12.3906 38.4297 12.5859 38.8984 12.5859 39.4453C12.5859 39.9922 12.3906 40.4609 12 40.8516C11.6094 41.2422 11.1328 41.4375 10.5703 41.4375ZM6.02344 36.8906C5.47656 36.8906 5 36.6953 4.59375 36.3047C4.20312 35.8984 4.00781 35.4219 4.00781 34.875C4.00781 34.3281 4.20312 33.8594 4.59375 33.4688C5 33.0625 5.47656 32.8594 6.02344 32.8594C6.57031 32.8594 7.03906 33.0625 7.42969 33.4688C7.82031 33.8594 8.01562 34.3281 8.01562 34.875C8.01562 35.4219 7.82031 35.8984 7.42969 36.3047C7.03906 36.6953 6.57031 36.8906 6.02344 36.8906ZM3.09375 31.1719C2.5625 31.1719 2.09375 30.9766 1.6875 30.5859C1.29688 30.1953 1.10156 29.7266 1.10156 29.1797C1.10156 28.6172 1.29688 28.1406 1.6875 27.75C2.09375 27.3594 2.5625 27.1641 3.09375 27.1641C3.65625 27.1641 4.13281 27.3594 4.52344 27.75C4.91406 28.1406 5.10938 28.6172 5.10938 29.1797C5.10938 29.7266 4.91406 30.1953 4.52344 30.5859C4.13281 30.9766 3.65625 31.1719 3.09375 31.1719ZM2.01562 24.7969C1.45312 24.7969 0.976562 24.6016 0.585938 24.2109C0.195312 23.8203 0 23.3438 0 22.7812C0 22.2344 0.195312 21.7656 0.585938 21.375C0.976562 20.9844 1.45312 20.7891 2.01562 20.7891C2.5625 20.7891 3.03125 20.9844 3.42188 21.375C3.8125 21.7656 4.00781 22.2344 4.00781 22.7812C4.00781 23.3438 3.8125 23.8203 3.42188 24.2109C3.03125 24.6016 2.5625 24.7969 2.01562 24.7969ZM3.09375 18.3984C2.5625 18.3984 2.09375 18.2031 1.6875 17.8125C1.29688 17.4219 1.10156 16.9531 1.10156 16.4062C1.10156 15.8438 1.29688 15.3672 1.6875 14.9766C2.09375 14.5859 2.5625 14.3906 3.09375 14.3906C3.65625 14.3906 4.13281 14.5859 4.52344 14.9766C4.91406 15.3672 5.10938 15.8438 5.10938 16.4062C5.10938 16.9531 4.91406 17.4219 4.52344 17.8125C4.13281 18.2031 3.65625 18.3984 3.09375 18.3984ZM6.02344 12.6797C5.47656 12.6797 5 12.4844 4.59375 12.0938C4.20312 11.7031 4.00781 11.2344 4.00781 10.6875C4.00781 10.1562 4.20312 9.69531 4.59375 9.30469C5 8.89844 5.47656 8.69531 6.02344 8.69531C6.57031 8.69531 7.03906 8.89844 7.42969 9.30469C7.82031 9.69531 8.01562 10.1562 8.01562 10.6875C8.01562 11.2344 7.82031 11.7031 7.42969 12.0938C7.03906 12.4844 6.57031 12.6797 6.02344 12.6797ZM10.5703 8.13281C10.0391 8.13281 9.57031 7.9375 9.16406 7.54688C8.77344 7.14062 8.57812 6.67188 8.57812 6.14062C8.57812 5.57812 8.77344 5.10156 9.16406 4.71094C9.57031 4.32031 10.0391 4.125 10.5703 4.125C11.1328 4.125 11.6094 4.32031 12 4.71094C12.3906 5.10156 12.5859 5.57812 12.5859 6.14062C12.5859 6.67188 12.3906 7.14062 12 7.54688C11.6094 7.9375 11.1328 8.13281 10.5703 8.13281ZM16.3594 5.20312C15.8125 5.20312 15.3438 5.00781 14.9531 4.61719C14.5625 4.22656 14.3672 3.75781 14.3672 3.21094C14.3672 2.66406 14.5625 2.19531 14.9531 1.80469C15.3438 1.39844 15.8125 1.19531 16.3594 1.19531C16.9219 1.19531 17.3984 1.39844 17.7891 1.80469C18.1797 2.19531 18.375 2.66406 18.375 3.21094C18.375 3.75781 18.1797 4.22656 17.7891 4.61719C17.3984 5.00781 16.9219 5.20312 16.3594 5.20312ZM40.1016 45.5625C36.9453 45.5625 33.9922 44.9688 31.2422 43.7812C28.5078 42.6094 26.0938 40.9766 24 38.8828C21.9062 36.7891 20.2656 34.3672 19.0781 31.6172C17.9062 28.8672 17.3203 25.9219 17.3203 22.7812C17.3203 19.6406 17.9062 16.6953 19.0781 13.9453C20.2656 11.1797 21.9062 8.75781 24 6.67969C26.0938 4.58594 28.5078 2.95312 31.2422 1.78125C33.9922 0.59375 36.9453 0 40.1016 0C43.2422 0 46.1875 0.59375 48.9375 1.78125C51.6875 2.95312 54.1016 4.58594 56.1797 6.67969C58.2734 8.75781 59.9062 11.1797 61.0781 13.9453C62.2656 16.6953 62.8594 19.6406 62.8594 22.7812C62.8594 25.9219 62.2656 28.8672 61.0781 31.6172C59.9062 34.3672 58.2734 36.7891 56.1797 38.8828C54.1016 40.9766 51.6875 42.6094 48.9375 43.7812C46.1875 44.9688 43.2422 45.5625 40.1016 45.5625ZM40.1016 41.3906C42.6641 41.3906 45.0703 40.9062 47.3203 39.9375C49.5703 38.9688 51.5469 37.6328 53.25 35.9297C54.9688 34.2266 56.3047 32.2578 57.2578 30.0234C58.2109 27.7734 58.6875 25.3594 58.6875 22.7812C58.6875 20.2031 58.2109 17.7969 57.2578 15.5625C56.3047 13.3125 54.9688 11.3359 53.25 9.63281C51.5469 7.92969 49.5703 6.59375 47.3203 5.625C45.0703 4.65625 42.6641 4.17188 40.1016 4.17188C37.5234 4.17188 35.1094 4.65625 32.8594 5.625C30.625 6.59375 28.6484 7.92969 26.9297 9.63281C25.2266 11.3359 23.8906 13.3125 22.9219 15.5625C21.9688 17.7969 21.4922 20.2031 21.4922 22.7812C21.4922 25.3594 21.9688 27.7734 22.9219 30.0234C23.8906 32.2578 25.2266 34.2266 26.9297 35.9297C28.6484 37.6328 30.625 38.9688 32.8594 39.9375C35.1094 40.9062 37.5234 41.3906 40.1016 41.3906Z" />
     </svg>
   ),
+  keyboard: (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <rect width="20" height="16" x="2" y="4" rx="2" />
+      <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10" />
+    </svg>
+  ),
   voiceover: (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       <path d="m11 7.601-5.994 8.19a1 1 0 0 0 .1 1.298l.817.818a1 1 0 0 0 1.314.087L15.09 12" />
@@ -269,29 +293,51 @@ export function isIosRuntime(runtime: string | null): boolean {
 export function SimulatorSettingsTool({
   udid,
   runtime,
+  eventsEndpoint,
+  uiRequest = hostUiRequest,
+  openEventStream = openHostEventStream,
 }: {
   udid: string;
   runtime: string | null;
+  /** Event-log SSE route; ⌘⇧K presses (from any tab) arrive here. */
+  eventsEndpoint?: string;
+  uiRequest?: typeof hostUiRequest;
+  openEventStream?: typeof openHostEventStream;
 }) {
   const [open, setOpen] = useState(true);
   const [state, setState] = useState<SettingsState | null>(null);
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const supported = isIosRuntime(runtime);
+  // Bumped per live hardware-keyboard event, so a status read that was in
+  // flight when one arrived doesn't overwrite it with an older value.
+  const liveKeyboard = useRef<{ seq: number; value: string | null }>({ seq: 0, value: null });
+  // Status reads can overlap (mount + stream snapshot); only the latest applies.
+  const refreshSeq = useRef(0);
 
   // Hydration can fail outright (server restarted under the tab, control
   // socket unreachable) or stall — both must land in the error state with a
   // Retry, never an eternal disabled section.
   const refresh = useCallback(async () => {
     setError(null);
+    const seqAtStart = liveKeyboard.current.seq;
+    const refreshId = ++refreshSeq.current;
     try {
-      const status = await hostUiRequest(
+      const status = await uiRequest(
         { device: udid },
         { signal: AbortSignal.timeout(15_000) },
       );
+      if (refreshId !== refreshSeq.current) return;
+      // A live event during the read is newer, even when the reply omits the
+      // key (read sent before a session existed).
+      const live = liveKeyboard.current;
+      if (status && live.seq !== seqAtStart && live.value) {
+        status[HARDWARE_KEYBOARD] = live.value;
+      }
       if (status) setState(status);
       else setError("Unexpected simulator-settings reply");
     } catch (e) {
+      if (refreshId !== refreshSeq.current) return;
       setError(
         e instanceof DOMException && e.name === "TimeoutError"
           ? "Timed out reading simulator settings"
@@ -300,7 +346,7 @@ export function SimulatorSettingsTool({
             : "Could not reach the preview server — reload the page if this persists",
       );
     }
-  }, [udid]);
+  }, [udid, uiRequest]);
 
   useEffect(() => {
     setState(null);
@@ -316,7 +362,7 @@ export function SimulatorSettingsTool({
       setError(null);
       setState((s) => (s ? { ...s, [option]: value } : s));
       try {
-        await hostUiRequest(
+        await uiRequest(
           { device: udid, option, value },
           { signal: AbortSignal.timeout(15_000) },
         );
@@ -330,8 +376,42 @@ export function SimulatorSettingsTool({
         setPending(null);
       }
     },
-    [udid, refresh],
+    [udid, uiRequest, refresh],
   );
+
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+
+  // The hardware keyboard also flips from ⌘⇧K (this or another tab); follow
+  // its live connect/disconnect events. The replayed history is skipped: it
+  // can predate the current boot. Every snapshot (first subscribe or a
+  // reconnect) re-reads the status instead, so a change made before the
+  // subscription or while disconnected isn't missed.
+  useEffect(() => {
+    if (!supported) return;
+    const stream = openEventStream(liveOnlyEventsPath(
+      eventsEndpoint ?? `${simEndpoint("api/event-log/events")}?device=${encodeURIComponent(udid)}`,
+    ));
+    stream.onmessage = ({ data }) => {
+      let message: { event?: EventLogEntry; events?: unknown };
+      try {
+        message = JSON.parse(data) as typeof message;
+      } catch {
+        return;
+      }
+      if (Array.isArray(message.events)) {
+        void refreshRef.current();
+        return;
+      }
+      const event = message.event;
+      if (event?.kind !== HARDWARE_KEYBOARD || (event.device && event.device !== udid)) return;
+      const value = event.action === "connect" ? "on" : event.action === "disconnect" ? "off" : null;
+      if (!value) return;
+      liveKeyboard.current = { seq: liveKeyboard.current.seq + 1, value };
+      setState((s) => (s ? { ...s, [HARDWARE_KEYBOARD]: value } : s));
+    };
+    return () => stream.close();
+  }, [udid, supported, eventsEndpoint, openEventStream]);
 
   // Rapid slider movements queue latest-wins: one exec in flight at a time,
   // intermediate values dropped, so out-of-order completions can't leave the
@@ -465,6 +545,17 @@ export function SimulatorSettingsTool({
               />
             </SettingRow>
           ))}
+
+          {state?.[HARDWARE_KEYBOARD] !== undefined && (
+            <SettingRow icon={I.keyboard} label="Hardware Keyboard">
+              <SettingSwitch
+                label="Hardware Keyboard"
+                checked={shown[HARDWARE_KEYBOARD] === "on"}
+                disabled={!ready || pending === HARDWARE_KEYBOARD}
+                onChange={(next) => apply(HARDWARE_KEYBOARD, next ? "on" : "off")}
+              />
+            </SettingRow>
+          )}
         </div>
         </>
       )}

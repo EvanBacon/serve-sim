@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
 import { join } from "path";
 import { simulatorDevicesDir } from "./simctl";
 import { STATE_DIR } from "./state";
@@ -54,6 +54,13 @@ export function writeHardwareKeyboardState(udid: string, enabled: boolean, opts:
     if (key == null) return;
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(file, JSON.stringify({ enabled, bootKey: key }));
+  } catch {}
+}
+
+/** Forget the saved value (state no longer known). Best effort; never throws. */
+export function clearHardwareKeyboardState(udid: string, opts: HardwareKeyboardStateOptions = {}): void {
+  try {
+    rmSync(paths(udid, opts).file, { force: true });
   } catch {}
 }
 

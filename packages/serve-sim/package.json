@@ -79,6 +79,7 @@
     "src/simctl.ts",
     "src/state.ts",
     "src/touch-remap.ts",
+    "src/ui-request.ts",
     "src/ui-settings.ts",
     "src/client/simulator/orientation.ts",
     "src/client/types.ts",

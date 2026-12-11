@@ -9,6 +9,7 @@ import {
   type DeviceSessionDependencies,
 } from "../device-session";
 import { duoHidHelperPath } from "../native";
+import { clearEventLogForTests, readEventLog } from "../event-log";
 
 const servers: Server[] = [];
 
@@ -505,7 +506,7 @@ describe("DeviceSession hardware keyboard HID", () => {
     } = {},
   ) {
     const calls: boolean[] = [];
-    const writes: boolean[] = [];
+    const writes: Array<boolean | null> = [];
     const control = { accept: true, probes: 0, keyDelivered: true };
     const session = new DeviceSession("TEST-UDID", {
       ...dependencies(),
@@ -520,6 +521,7 @@ describe("DeviceSession hardware keyboard HID", () => {
       hardwareKeyboardState: {
         read: () => (writes.length ? writes.at(-1)! : saved),
         write: (_udid, enabled) => { writes.push(enabled); },
+        clear: () => { writes.push(null); },
       },
       softwareKeyboardVisible: () => {
         control.probes++;
@@ -620,6 +622,118 @@ describe("DeviceSession hardware keyboard HID", () => {
     expect(k.calls).toEqual([false, true, false]);
     expect(k.writes).toEqual([false, true, false]);
     expect(k.control.probes).toBe(1);
+    k.session.close();
+  });
+
+  test("explicit sets connect or disconnect regardless of the current state", async () => {
+    const k = keyboardSession({ saved: true });
+    expect(await k.session.setHardwareKeyboard(true)).toBe(true);
+    expect(await k.session.setHardwareKeyboard(false)).toBe(true);
+    expect(await k.session.setHardwareKeyboard(false)).toBe(true);
+    expect(k.calls).toEqual([true, false, false]);
+    expect(k.writes).toEqual([true, false, false]);
+    expect(k.control.probes).toBe(0);
+    k.session.close();
+  });
+
+  test("a failed explicit set reports false and keeps the saved state", async () => {
+    const k = keyboardSession({ saved: true });
+    k.control.accept = false;
+    expect(await k.session.setHardwareKeyboard(false)).toBe(false);
+    expect(k.writes).toEqual([]);
+    expect(await k.session.hardwareKeyboardEnabled()).toBe(true);
+    k.session.close();
+  });
+
+  test("a failed explicit connect clears the saved state so status re-derives from AX", async () => {
+    // Native connects as disconnect-then-connect; if only the connect fails
+    // the guest is left disconnected, so a saved "on" would be stale.
+    const k = keyboardSession({ saved: true, visible: async () => true });
+    k.control.accept = false;
+    expect(await k.session.setHardwareKeyboard(true)).toBe(false);
+    expect(k.writes).toEqual([null]);
+    expect(await k.session.hardwareKeyboardEnabled()).toBe(false);
+    expect(k.control.probes).toBe(1);
+    k.session.close();
+  });
+
+  test("a status estimate that outlasts its budget publishes the late settled value", async () => {
+    clearEventLogForTests();
+    let settle!: (visible: boolean) => void;
+    const k = keyboardSession({ visible: () => new Promise<boolean | null>((resolve) => { settle = resolve; }) });
+    // No saved state, nothing typed: the fallback guess is "disconnected".
+    expect(await k.session.hardwareKeyboardEstimate(20)).toBe(false);
+    const keyboardEvents = () => readEventLog({ device: "TEST-UDID" }).filter((e) => e.kind === "hardware-keyboard");
+    expect(keyboardEvents()).toEqual([]);
+    settle(false);
+    await waitFor(() => keyboardEvents().length === 1);
+    expect(keyboardEvents()[0]!.action).toBe("connect");
+    expect(k.writes).toEqual([]);
+    k.session.close();
+  });
+
+  test("a late settled value matching the returned guess publishes nothing", async () => {
+    clearEventLogForTests();
+    let settle!: (visible: boolean) => void;
+    const k = keyboardSession({ visible: () => new Promise<boolean | null>((resolve) => { settle = resolve; }) });
+    expect(await k.session.hardwareKeyboardEstimate(20)).toBe(false);
+    settle(true);
+    expect(await k.session.hardwareKeyboardEnabled()).toBe(false);
+    expect(readEventLog({ device: "TEST-UDID" }).filter((e) => e.kind === "hardware-keyboard")).toEqual([]);
+    k.session.close();
+  });
+
+  test("reading the state matches what the next toggle flips from", async () => {
+    const read = async (k: ReturnType<typeof keyboardSession>) => {
+      try {
+        return await k.session.hardwareKeyboardEnabled();
+      } finally {
+        k.session.close();
+      }
+    };
+    expect(await read(keyboardSession({ saved: false }))).toBe(false);
+    expect(await read(keyboardSession({ visible: async () => true }))).toBe(false);
+    expect(await read(keyboardSession({ visible: async () => false }))).toBe(true);
+    expect(await read(keyboardSession())).toBe(false);
+    const typed = keyboardSession();
+    typed.key(0x04);
+    expect(await read(typed)).toBe(true);
+  });
+
+  test("a read queued behind a toggle sees the toggled value", async () => {
+    const k = keyboardSession({ saved: true });
+    k.toggle();
+    expect(await k.session.hardwareKeyboardEnabled()).toBe(false);
+    expect(k.calls).toEqual([false]);
+    k.session.close();
+  });
+
+  test("the status estimate answers with the settled state when it is quick", async () => {
+    const k = keyboardSession({ visible: async () => false });
+    expect(await k.session.hardwareKeyboardEstimate(1_000)).toBe(true);
+    k.session.close();
+  });
+
+  test("the status estimate doesn't wait out a slow AX check", async () => {
+    const k = keyboardSession({ visible: () => new Promise<boolean | null>(() => {}) });
+    k.key(0x04);
+    const started = Date.now();
+    // No saved state: falls back to the forwarded-typing guess.
+    expect(await k.session.hardwareKeyboardEstimate(20)).toBe(true);
+    expect(Date.now() - started).toBeLessThan(1_000);
+    k.session.close();
+  });
+
+  test("the status estimate doesn't wait behind a toggle in flight", async () => {
+    const k = keyboardSession({ saved: false });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    // Stand-in for a toggle whose native call is still running.
+    const held = (k.session as unknown as { enqueueHardwareKeyboard(task: () => Promise<void>): Promise<void> })
+      .enqueueHardwareKeyboard(() => gate);
+    expect(await k.session.hardwareKeyboardEstimate(20)).toBe(false);
+    release();
+    await held;
     k.session.close();
   });
 

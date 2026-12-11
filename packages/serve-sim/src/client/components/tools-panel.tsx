@@ -56,7 +56,7 @@ export function ToolsPanel({
         <div className="p-3.5 overflow-y-auto flex-1 flex flex-col gap-3">
           <AppDetectionTool udid={udid} currentApp={currentApp} />
           <EventLogTool udid={udid} eventsEndpoint={eventLogEventsEndpoint} />
-          <SimulatorSettingsTool udid={udid} runtime={deviceRuntime} />
+          <SimulatorSettingsTool udid={udid} runtime={deviceRuntime} eventsEndpoint={eventLogEventsEndpoint} />
           <AxTreeTool
             overlayEnabled={axOverlayEnabled}
             onToggleOverlay={onToggleAxOverlay}

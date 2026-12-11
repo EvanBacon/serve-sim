@@ -51,11 +51,12 @@ import {
   serveDeviceKitChromeAsset,
   serveDevicePlaceholderAsset,
 } from "./devicekit-chrome";
-import { createExecUpgradeHandler, EXEC_DISABLED_MESSAGE, type UiRequestHandler } from "./exec-ws";
+import { createExecUpgradeHandler, EXEC_DISABLED_MESSAGE } from "./exec-ws";
 import { createHostRpcHandler } from "./host-rpc";
 import { createPasteboardRoute, type DevicectlRunner } from "./pasteboard";
 import { createOpenUrlRoute, handleScreenshotRequest, type HostRunner } from "./remote-actions";
-import { UI_OPTIONS, getUiStatus, normalizeUiValue, setUiOption } from "./ui-settings";
+import { getUiStatus, setUiOption } from "./ui-settings";
+import { createUiRequestHandler } from "./ui-request";
 import type { PreviewInitialState } from "./preview-initial-state";
 import { resolveDeviceSet, sameDeviceSet, simctlArguments, simctlBootStatusArguments } from "./simctl";
 import { authBootstrapPage } from "./auth-bootstrap";
@@ -1780,33 +1781,20 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
   // Simulator-settings requests run in-process (just the underlying simctl /
   // ax-tool spawn) instead of round-tripping a full `node <cli>` exec per
   // sidebar interaction.
-  const handleUiRequest: UiRequestHandler = async (payload) => {
-    const p = (payload ?? {}) as { device?: string; option?: string; value?: string };
-    if (typeof p.device !== "string" || !/^[0-9A-Za-z-]+$/.test(p.device)) {
-      throw new Error("missing or invalid device udid");
-    }
-    if (p.option === undefined) {
-      return { status: await getUiStatus(p.device) };
-    }
-    if (!UI_OPTIONS[p.option]) throw new Error(`unknown option: ${p.option}`);
-    const value = typeof p.value === "string" ? normalizeUiValue(p.option, p.value) : null;
-    if (value === null) throw new Error(`invalid value for ${p.option}: ${p.value}`);
-    await setUiOption(p.device, p.option, value);
-    try {
-      recordEventLogEvent({
-        device: p.device,
-        source: "ui",
-        kind: "ui-setting",
-        action: p.option,
-        status: "ok",
-        summary: `UI ${p.option} ${value}`,
-        details: { option: p.option, value },
-      });
-    } catch {
-      // Event-log recording is diagnostic; it must not fail the UI request.
-    }
-    return { ok: true };
-  };
+  const handleUiRequest = createUiRequestHandler({
+    getUiStatus,
+    setUiOption,
+    keyboardSession: (udid) => liveDeviceSessions(udid)[0],
+    recordUiSetting: (device, option, value) => recordEventLogEvent({
+      device,
+      source: "ui",
+      kind: "ui-setting",
+      action: option,
+      status: "ok",
+      summary: `UI ${option} ${value}`,
+      details: { option, value },
+    }),
+  });
 
   const middleware = (async (req: SimReq, res: SimRes, next?: SimNext) => {
     const rawUrl: string = req.url ?? "";
