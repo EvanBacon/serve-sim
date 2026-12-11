@@ -9,6 +9,7 @@ import {
   type DeviceSessionDependencies,
 } from "../device-session";
 import { duoHidHelperPath } from "../native";
+import { clearEventLogForTests, readEventLog } from "../event-log";
 
 const servers: Server[] = [];
 
@@ -505,7 +506,7 @@ describe("DeviceSession hardware keyboard HID", () => {
     } = {},
   ) {
     const calls: boolean[] = [];
-    const writes: boolean[] = [];
+    const writes: Array<boolean | null> = [];
     const control = { accept: true, probes: 0, keyDelivered: true };
     const session = new DeviceSession("TEST-UDID", {
       ...dependencies(),
@@ -520,6 +521,7 @@ describe("DeviceSession hardware keyboard HID", () => {
       hardwareKeyboardState: {
         read: () => (writes.length ? writes.at(-1)! : saved),
         write: (_udid, enabled) => { writes.push(enabled); },
+        clear: () => { writes.push(null); },
       },
       softwareKeyboardVisible: () => {
         control.probes++;
@@ -640,6 +642,44 @@ describe("DeviceSession hardware keyboard HID", () => {
     expect(await k.session.setHardwareKeyboard(false)).toBe(false);
     expect(k.writes).toEqual([]);
     expect(await k.session.hardwareKeyboardEnabled()).toBe(true);
+    k.session.close();
+  });
+
+  test("a failed explicit connect clears the saved state so status re-derives from AX", async () => {
+    // Native connects as disconnect-then-connect; if only the connect fails
+    // the guest is left disconnected, so a saved "on" would be stale.
+    const k = keyboardSession({ saved: true, visible: async () => true });
+    k.control.accept = false;
+    expect(await k.session.setHardwareKeyboard(true)).toBe(false);
+    expect(k.writes).toEqual([null]);
+    expect(await k.session.hardwareKeyboardEnabled()).toBe(false);
+    expect(k.control.probes).toBe(1);
+    k.session.close();
+  });
+
+  test("a status estimate that outlasts its budget publishes the late settled value", async () => {
+    clearEventLogForTests();
+    let settle!: (visible: boolean) => void;
+    const k = keyboardSession({ visible: () => new Promise<boolean | null>((resolve) => { settle = resolve; }) });
+    // No saved state, nothing typed: the fallback guess is "disconnected".
+    expect(await k.session.hardwareKeyboardEstimate(20)).toBe(false);
+    const keyboardEvents = () => readEventLog({ device: "TEST-UDID" }).filter((e) => e.kind === "hardware-keyboard");
+    expect(keyboardEvents()).toEqual([]);
+    settle(false);
+    await waitFor(() => keyboardEvents().length === 1);
+    expect(keyboardEvents()[0]!.action).toBe("connect");
+    expect(k.writes).toEqual([]);
+    k.session.close();
+  });
+
+  test("a late settled value matching the returned guess publishes nothing", async () => {
+    clearEventLogForTests();
+    let settle!: (visible: boolean) => void;
+    const k = keyboardSession({ visible: () => new Promise<boolean | null>((resolve) => { settle = resolve; }) });
+    expect(await k.session.hardwareKeyboardEstimate(20)).toBe(false);
+    settle(true);
+    expect(await k.session.hardwareKeyboardEnabled()).toBe(false);
+    expect(readEventLog({ device: "TEST-UDID" }).filter((e) => e.kind === "hardware-keyboard")).toEqual([]);
     k.session.close();
   });
 

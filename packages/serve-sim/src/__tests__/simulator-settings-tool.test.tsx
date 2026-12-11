@@ -163,15 +163,49 @@ describe("SimulatorSettingsTool hardware keyboard switch", () => {
     expect(keyboardSwitch()?.getAttribute("aria-checked")).toBe("true");
   });
 
-  test("re-reads the status after the stream reconnects", async () => {
+  test("a live event during a status read that omits the key still shows the row", async () => {
+    // The status read began before a session existed; one opened meanwhile.
+    delete status["hardware-keyboard"];
+    let release!: () => void;
+    holdStatus = new Promise((resolve) => { release = resolve; });
+    await render();
+    await emit({ event: { kind: "hardware-keyboard", action: "connect", device: "UDID-1" } });
+    await act(async () => { release(); });
+    expect(keyboardSwitch()?.getAttribute("aria-checked")).toBe("true");
+  });
+
+  test("re-reads the status after the first snapshot, missing nothing before the subscription", async () => {
     await render();
     const reads = () => requests.filter((r) => r.option === undefined).length;
     expect(reads()).toBe(1);
-    await emit({ events: [] });
-    expect(reads()).toBe(1);
+    // Another viewer connected it between the status read and the subscribe;
+    // the snapshot's history is still ignored, the re-read picks it up.
     status["hardware-keyboard"] = "on";
+    await emit({ events: [{ kind: "hardware-keyboard", action: "disconnect", device: "UDID-1" }] });
+    expect(reads()).toBe(2);
+    expect(keyboardSwitch()?.getAttribute("aria-checked")).toBe("true");
+  });
+
+  test("re-reads the status after the stream reconnects", async () => {
+    await render();
+    const reads = () => requests.filter((r) => r.option === undefined).length;
     await emit({ events: [] });
     expect(reads()).toBe(2);
+    status["hardware-keyboard"] = "on";
+    await emit({ events: [] });
+    expect(reads()).toBe(3);
+    expect(keyboardSwitch()?.getAttribute("aria-checked")).toBe("true");
+  });
+
+  test("an older status reply landing after a newer one is dropped", async () => {
+    let release!: () => void;
+    holdStatus = new Promise((resolve) => { release = resolve; });
+    await render();
+    holdStatus = null;
+    status["hardware-keyboard"] = "on";
+    await emit({ events: [] });
+    expect(keyboardSwitch()?.getAttribute("aria-checked")).toBe("true");
+    await act(async () => { release(); });
     expect(keyboardSwitch()?.getAttribute("aria-checked")).toBe("true");
   });
 
