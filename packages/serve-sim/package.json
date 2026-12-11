@@ -28,6 +28,7 @@
     "dist/serve-sim-cli.js",
     "dist/middleware.js",
     "dist/middleware.cjs",
+    "dist/types/**/*.d.ts",
     "dist/simcam/libSimCameraInjector.dylib",
     "dist/simcam/serve-sim-camera-helper",
     "dist/simax/serve-sim-ax-settings",
@@ -105,13 +106,13 @@
   ],
   "exports": {
     "./middleware": {
+      "types": "./dist/types/middleware.d.ts",
       "require": "./dist/middleware.cjs",
-      "import": "./dist/middleware.js",
-      "types": "./src/middleware.ts"
+      "import": "./dist/middleware.js"
     },
     "./state": {
-      "import": "./src/state.ts",
-      "types": "./src/state.ts"
+      "types": "./dist/types/state.d.ts",
+      "import": "./src/state.ts"
     }
   },
   "scripts": {

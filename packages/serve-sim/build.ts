@@ -18,8 +18,8 @@
  * encoded) is injected into every artifact that could need to serve the UI
  * via the __PREVIEW_HTML_B64__ build-time define.
  */
-import { resolve } from "path";
-import { mkdirSync, writeFileSync, rmSync, readFileSync } from "fs";
+import { dirname, resolve } from "path";
+import { existsSync, mkdirSync, readdirSync, writeFileSync, rmSync, readFileSync } from "fs";
 import { spawnSync } from "child_process";
 import tailwindPlugin from "bun-plugin-tailwind";
 import { parseServeSimArch } from "./src/serve-sim-arch";
@@ -151,6 +151,42 @@ writeFileSync(
   `"use strict";\nmodule.exports = require("./middleware.js");\n`,
 );
 console.log("dist/middleware.cjs (wrapper)");
+
+// ─── 3b. Declarations for the public subpath exports ─────────────────────
+// package.json "types" must point at .d.ts, not src .ts: consumers typecheck
+// .ts under node_modules even with skipLibCheck, so their stricter compiler
+// options would surface errors in serve-sim's own source (#256).
+
+const dtsDir = resolve(distDir, "types");
+const tsc = spawnSync(
+  process.execPath,
+  [require.resolve("typescript/bin/tsc"), "-p", resolve(root, "tsconfig.dts.json")],
+  { stdio: "inherit", cwd: root },
+);
+if (tsc.status !== 0) {
+  console.error("Declaration build failed.");
+  process.exit(tsc.status ?? 1);
+}
+// tsc keeps the source's extensionless relative specifiers. serve-sim is
+// "type": "module", so node16/nodenext consumers can't resolve those and the
+// types silently degrade to `any`; add the explicit .js extension.
+for (const file of readdirSync(dtsDir, { recursive: true, encoding: "utf-8" })) {
+  if (!file.endsWith(".d.ts")) continue;
+  const path = resolve(dtsDir, file);
+  const fixed = readFileSync(path, "utf-8").replace(
+    /((?:from\s+|import\()["'])(\.{1,2}\/[^"']+?)(["'])/g,
+    (match, head: string, spec: string, tail: string) => {
+      if (spec.endsWith(".js")) return match;
+      const base = resolve(dirname(path), spec);
+      if (existsSync(`${base}.d.ts`)) return `${head}${spec}.js${tail}`;
+      if (existsSync(resolve(base, "index.d.ts"))) return `${head}${spec}/index.js${tail}`;
+      console.error(`Unresolved import ${spec} in dist/types/${file}`);
+      process.exit(1);
+    },
+  );
+  writeFileSync(path, fixed);
+}
+console.log("dist/types/*.d.ts  (middleware + state declarations)");
 
 // ─── 4. Bin JS bundles ───────────────────────────────────────────────────
 // dist/serve-sim-cli.js is the whole CLI. dist/serve-sim.js is the bin: only
