@@ -312,6 +312,8 @@ export function SimulatorSettingsTool({
   // Bumped per live hardware-keyboard event, so a status read that was in
   // flight when one arrived doesn't overwrite it with an older value.
   const liveKeyboard = useRef<{ seq: number; value: string | null }>({ seq: 0, value: null });
+  // Status reads can overlap (mount + stream snapshot); only the latest applies.
+  const refreshSeq = useRef(0);
 
   // Hydration can fail outright (server restarted under the tab, control
   // socket unreachable) or stall — both must land in the error state with a
@@ -319,18 +321,23 @@ export function SimulatorSettingsTool({
   const refresh = useCallback(async () => {
     setError(null);
     const seqAtStart = liveKeyboard.current.seq;
+    const refreshId = ++refreshSeq.current;
     try {
       const status = await uiRequest(
         { device: udid },
         { signal: AbortSignal.timeout(15_000) },
       );
+      if (refreshId !== refreshSeq.current) return;
+      // A live event during the read is newer, even when the reply omits the
+      // key (read sent before a session existed).
       const live = liveKeyboard.current;
-      if (status && live.seq !== seqAtStart && live.value && status[HARDWARE_KEYBOARD] !== undefined) {
+      if (status && live.seq !== seqAtStart && live.value) {
         status[HARDWARE_KEYBOARD] = live.value;
       }
       if (status) setState(status);
       else setError("Unexpected simulator-settings reply");
     } catch (e) {
+      if (refreshId !== refreshSeq.current) return;
       setError(
         e instanceof DOMException && e.name === "TimeoutError"
           ? "Timed out reading simulator settings"
@@ -377,15 +384,14 @@ export function SimulatorSettingsTool({
 
   // The hardware keyboard also flips from ⌘⇧K (this or another tab); follow
   // its live connect/disconnect events. The replayed history is skipped: it
-  // can predate the current boot, and the status read already covers it. A
-  // history snapshot after the first means the stream reconnected and may
-  // have missed events, so re-read the status.
+  // can predate the current boot. Every snapshot (first subscribe or a
+  // reconnect) re-reads the status instead, so a change made before the
+  // subscription or while disconnected isn't missed.
   useEffect(() => {
     if (!supported) return;
     const stream = openEventStream(liveOnlyEventsPath(
       eventsEndpoint ?? `${simEndpoint("api/event-log/events")}?device=${encodeURIComponent(udid)}`,
     ));
-    let snapshots = 0;
     stream.onmessage = ({ data }) => {
       let message: { event?: EventLogEntry; events?: unknown };
       try {
@@ -394,7 +400,7 @@ export function SimulatorSettingsTool({
         return;
       }
       if (Array.isArray(message.events)) {
-        if (snapshots++ > 0) void refreshRef.current();
+        void refreshRef.current();
         return;
       }
       const event = message.event;

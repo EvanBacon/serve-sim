@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { axTreeHasSoftwareKeyboard, readHardwareKeyboardState, writeHardwareKeyboardState } from "../hardware-keyboard-state";
+import { axTreeHasSoftwareKeyboard, clearHardwareKeyboardState, readHardwareKeyboardState, writeHardwareKeyboardState } from "../hardware-keyboard-state";
 
 const UDID = "TEST-UDID";
 const roots: string[] = [];
@@ -31,6 +31,14 @@ describe("hardware keyboard state", () => {
     expect(readHardwareKeyboardState(UDID, opts)).toBe(false);
     writeHardwareKeyboardState(UDID, true, opts);
     expect(readHardwareKeyboardState(UDID, opts)).toBe(true);
+  });
+
+  test("clearing forgets the value and tolerates nothing saved", () => {
+    const { opts } = setup();
+    clearHardwareKeyboardState(UDID, opts);
+    writeHardwareKeyboardState(UDID, true, opts);
+    clearHardwareKeyboardState(UDID, opts);
+    expect(readHardwareKeyboardState(UDID, opts)).toBeNull();
   });
 
   test("a reboot (new bootstrap mtime) ignores the previous boot's value", () => {

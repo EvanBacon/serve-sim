@@ -1,5 +1,5 @@
 import { deviceHubInputShadowedMessage, readDeviceHubInputShadowed } from "./device-hub-input";
-import { axTreeHasSoftwareKeyboard, readHardwareKeyboardState, writeHardwareKeyboardState } from "./hardware-keyboard-state";
+import { axTreeHasSoftwareKeyboard, clearHardwareKeyboardState, readHardwareKeyboardState, writeHardwareKeyboardState } from "./hardware-keyboard-state";
 import { isModifierUsage } from "./keyboard-modifiers";
 import { DuoRenderer, DuoRendererError, logDuoRendererFailure } from "./duo-renderer";
 import { DuoPreview, type DuoRendererEvent } from "./duo-preview";
@@ -386,6 +386,7 @@ export interface DeviceSessionDependencies {
   hardwareKeyboardState?: {
     read: (udid: string) => boolean | null;
     write: (udid: string, enabled: boolean) => void;
+    clear?: (udid: string) => void;
   };
   /** Whether the software keyboard is on screen, or null if unknown; defaults to an AX probe. */
   softwareKeyboardVisible?: (udid: string) => Promise<boolean | null>;
@@ -490,6 +491,8 @@ export class DeviceSession {
   // software keyboard is on screen; forwarded typing is the last resort.
   private forwardedTypingKey = false;
   private hardwareKeyboardQueue: Promise<void> = Promise.resolve();
+  /** Bumped per applied change, so a late estimate doesn't echo a newer toggle. */
+  private hardwareKeyboardChanges = 0;
   private duoStateQueue: Promise<void> = Promise.resolve();
   private readonly streamResponses = new Set<ServerResponse>();
   private readonly avccSockets = new Set<AvccMessageSocket>();
@@ -1889,11 +1892,22 @@ export class DeviceSession {
    * hardwareKeyboardEnabled(), but answered within `budgetMs`: when an AX check
    * or a queued toggle would take longer, fall back to the saved state or, with
    * none, the forwarded-typing guess. For status displays that must not stall;
-   * the live connect/disconnect events correct a stale guess.
+   * a late settled value that differs from the guess is published as a live
+   * connect/disconnect event (not saved: the store holds explicit choices).
    */
   async hardwareKeyboardEstimate(budgetMs = HARDWARE_KEYBOARD_ESTIMATE_BUDGET_MS): Promise<boolean> {
-    const settled = await withTimeout(this.hardwareKeyboardEnabled(), budgetMs).catch(() => null);
-    return settled ?? this.hardwareKeyboardStore().read(this.udid) ?? this.forwardedTypingKey;
+    const changes = this.hardwareKeyboardChanges;
+    const exact = this.hardwareKeyboardEnabled();
+    const settled = await withTimeout(exact, budgetMs).catch(() => null);
+    if (settled != null) return settled;
+    const guess = this.hardwareKeyboardStore().read(this.udid) ?? this.forwardedTypingKey;
+    exact.then((enabled) => {
+      // A toggle in between already published its own event.
+      if (enabled !== guess && changes === this.hardwareKeyboardChanges) {
+        this.recordHidEvent(0x0f, { enabled });
+      }
+    }, () => {});
+    return guess;
   }
 
   /** Connect or disconnect the hardware keyboard explicitly (idempotent). */
@@ -1905,6 +1919,7 @@ export class DeviceSession {
     return this.dependencies?.hardwareKeyboardState ?? {
       read: (udid: string) => readHardwareKeyboardState(udid),
       write: (udid: string, enabled: boolean) => writeHardwareKeyboardState(udid, enabled),
+      clear: (udid: string) => clearHardwareKeyboardState(udid),
     };
   }
 
@@ -1927,8 +1942,16 @@ export class DeviceSession {
   }
 
   private async applyHardwareKeyboard(enabled: boolean): Promise<boolean> {
-    if (!await this.hid.hardwareKeyboard(enabled)) return false;
-    this.hardwareKeyboardStore().write(this.udid, enabled);
+    const store = this.hardwareKeyboardStore();
+    if (!await this.hid.hardwareKeyboard(enabled)) {
+      // Native connects as disconnect-then-connect; a failure after the
+      // disconnect leaves the guest in an unknown state, so drop the saved
+      // value and let the next read re-derive it from AX.
+      if (enabled && store.read(this.udid) != null) store.clear?.(this.udid);
+      return false;
+    }
+    store.write(this.udid, enabled);
+    this.hardwareKeyboardChanges++;
     this.recordHidEvent(0x0f, { enabled });
     return true;
   }
