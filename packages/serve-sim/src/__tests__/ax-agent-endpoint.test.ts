@@ -173,6 +173,27 @@ describe("POST /ax/act", () => {
     expect(touches).toEqual([]);
   });
 
+  test.each(["begin", "end"] as const)("returns 503 when the direct touch %s is refused", async (refusedPhase) => {
+    const attempted: string[] = [];
+    const deps = fakeDeps({ current: HOME }, []);
+    deps.readDeviceHubInputShadowed = async () => true;
+    deps.hid = {
+      ...deps.hid,
+      usesGuestDigitizer: async () => true,
+      touch: async (phase) => {
+        attempted.push(phase);
+        return phase !== refusedPhase;
+      },
+    };
+
+    const base = await serve(new DeviceSession("UDID-AX", deps));
+    await fetch(`${base}/ax/snapshot`);
+    const res = await act(base, { ref: "@e2" });
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: "input_unavailable" });
+    expect(attempted).toEqual(refusedPhase === "begin" ? ["begin"] : ["begin", "end"]);
+  });
+
   test("taps the element center via HID and, with settle, returns the diff to the new screen", async () => {
     const touches: Touch[] = [];
     const screens = { current: HOME };

@@ -59,6 +59,9 @@ actor HIDInjector {
     private var simDevice: NSObject?
     private let springBoardLauncher = SpringBoardLauncher()
     private var deviceHubKeyboardBridge: DeviceHubKeyboardBridge?
+    private var directInput: DTUHIDConnection<DTUHIDBridge>?
+    private var isClosed = false
+    private static let directInputSetting = ProcessInfo.processInfo.environment["SERVE_SIM_DTUHID"]
 
     // IndigoHIDMessageForMouseNSEvent(CGPoint*, CGPoint*, IndigoHIDTarget, NSEventType, NSSize, IndigoHIDEdge)
     // arm64 ABI: pointer/int params → x0-x4, float params → d0-d1 (independent numbering).
@@ -186,6 +189,18 @@ actor HIDInjector {
         let deviceName = device.value(forKey: "name") as? String ?? deviceUDID
         let runtimeName = (device.value(forKey: "runtime") as? NSObject)?
             .value(forKey: "name") as? String
+        let route = DTUHIDRoute(setting: Self.directInputSetting, runtimeName: runtimeName, isDuo: duoBridge != nil)
+        if route == .pending {
+            directInput = DTUHIDConnection(
+                route: route,
+                connect: { [weak self] in
+                    guard let self else { throw DTUHIDConnectionError.closed }
+                    return try await self.openGuestDigitizer()
+                },
+                isConnected: { $0.isConnected },
+                onFallback: { Self.logLine("[hid] Direct input unavailable; using existing simulator input") }
+            )
+        }
         self.deviceHubKeyboardBridge = DeviceHubKeyboardBridge.makeIfSupported(
             deviceUDID: deviceUDID,
             deviceName: deviceName,
@@ -458,6 +473,19 @@ actor HIDInjector {
         return mouseFunc(&point, nil, touchTarget, eventType, 1.0, 1.0, edge)
     }
 
+    func usesGuestDigitizer() async -> Bool {
+        let supported = await directInput?.usesDirectInput() ?? false
+        return !isClosed && supported
+    }
+
+    private func openGuestDigitizer() async throws -> DTUHIDBridge {
+        guard !isClosed else { throw DTUHIDConnectionError.closed }
+        guard let simDevice else { throw DTUHIDBridge.Unavailable("Simulator unavailable") }
+        let bridge = try DTUHIDBridge(device: simDevice)
+        try await bridge.probe()
+        return bridge
+    }
+
     /// Synchronously build + send a single touch. For use inside gesture blocks
     /// already running on `inputQueue`.
     @discardableResult
@@ -467,14 +495,39 @@ actor HIDInjector {
     }
 
     /// Returns whether the touch was handed to the HID client.
-    func sendTouch(type: String, x: Double, y: Double, screenWidth: Int, screenHeight: Int, edge: UInt32 = 0) -> Bool {
+    func sendTouch(type: String, x: Double, y: Double, screenWidth: Int, screenHeight: Int, edge: UInt32 = 0) async -> Bool {
         updateTouchTarget(width: screenWidth, height: screenHeight)
+        do {
+            let digitizer = try await directInput?.resolve()
+            guard !isClosed else { return false }
+            if let digitizer {
+                return sendDirectTouch(digitizer, type: type, x: x, y: y, edge: edge)
+            }
+        } catch {
+            return false
+        }
         guard let msg = touchMessage(type: type, x: x, y: y, edge: edge) else { return false }
         hidLog("[hid] Sending \(type) at (\(String(format:"%.3f",x)),\(String(format:"%.3f",y)))\(edge > 0 ? " edge=\(edge)" : "")")
         return rawSend(msg, release: type == "end")
     }
 
-    func sendMultiTouch(type: String, x1: Double, y1: Double, x2: Double, y2: Double, screenWidth: Int, screenHeight: Int) -> Bool {
+    private func sendDirectTouch(_ digitizer: DTUHIDBridge, type: String, x: Double, y: Double, second: CGPoint? = nil, edge: UInt32 = 0) -> Bool {
+        guard let message = DTUHIDMessages.touch(type: type, x: x, y: y, second: second, edge: edge)
+        else { return false }
+        hidLog("[hid] Direct touch \(type)")
+        return digitizer.send(message)
+    }
+
+    func sendMultiTouch(type: String, x1: Double, y1: Double, x2: Double, y2: Double, screenWidth: Int, screenHeight: Int) async -> Bool {
+        do {
+            let digitizer = try await directInput?.resolve()
+            guard !isClosed else { return false }
+            if let digitizer {
+                return sendDirectTouch(digitizer, type: type, x: x1, y: y1, second: CGPoint(x: x2, y: y2))
+            }
+        } catch {
+            return false
+        }
         guard let mouseFunc = mouseFunc else { return false }
 
         let eventType: Int32
@@ -536,12 +589,23 @@ actor HIDInjector {
     /// - Parameters:
     ///   - type: "down" or "up"
     ///   - usage: HID usage code (e.g. 0x04 = 'A', 0x28 = Enter, 0xE1 = LeftShift)
-    func sendKey(type: String, usage: UInt32) {
+    func sendKey(type: String, usage: UInt32) async throws {
         let direction: UInt32
         switch type {
         case "down": direction = 1
         case "up":   direction = 2
         default: return
+        }
+
+        let digitizer = try await directInput?.resolve()
+        // The injector may close while the connection actor hands back a bridge.
+        guard !isClosed else { throw DTUHIDConnectionError.closed }
+        if let digitizer {
+            hidLog("[hid] Direct keyboard event \(type)")
+            guard digitizer.send(DTUHIDMessages.key(usage: usage, down: type == "down")) else {
+                throw DTUHIDConnectionError.disconnected
+            }
+            return
         }
 
         if deviceHubKeyboardBridge?.send(type: type, usage: usage) == true {
@@ -606,20 +670,37 @@ actor HIDInjector {
     private static let scrollGestureIdle: TimeInterval = 0.1
 
     private var scrollDragActive = false
+    private var scrollDigitizer: DTUHIDBridge?
     private var scrollFingerX = 0.5
     private var scrollFingerY = 0.5
     private var scrollAnchorX = 0.5   // where the gesture (re)starts — under the cursor
     private var scrollAnchorY = 0.5
-    private var scrollEndWork: DispatchWorkItem?
+    private var scrollEndToken: UUID?
 
     private func clampFinger(_ v: Double) -> Double {
         min(max(v, HIDInjector.scrollEdgeMargin), 1 - HIDInjector.scrollEdgeMargin)
     }
 
+    private func resetScrollDrag() {
+        scrollEndToken = nil
+        scrollDragActive = false
+    }
+
+    private func sendScrollContact(type: String, x: Double, y: Double) throws {
+        if let scrollDigitizer {
+            guard sendDirectTouch(scrollDigitizer, type: type, x: x, y: y) else {
+                resetScrollDrag()
+                throw DTUHIDConnectionError.disconnected
+            }
+        } else {
+            rawSendTouch(type: type, x: x, y: y)
+        }
+    }
+
     /// Touch down to (re)start the scroll drag, then let iOS register the
     /// touch-down before the finger moves. Runs on `inputQueue`.
-    private func beginDrag(x: Double, y: Double) {
-        rawSendTouch(type: "begin", x: x, y: y)
+    private func beginDrag(x: Double, y: Double) throws {
+        try sendScrollContact(type: "begin", x: x, y: y)
         usleep(8000)
     }
 
@@ -629,9 +710,21 @@ actor HIDInjector {
     ///   - dy: Vertical scroll delta in device pixels (positive = content down).
     ///   - anchorX/anchorY: Normalized (0–1) cursor position to begin the drag
     ///     under, so iOS pans the view beneath the pointer. Nil = screen center.
-    func sendScroll(dx: Double, dy: Double, anchorX: Double?, anchorY: Double?, screenWidth: Int, screenHeight: Int) async {
+    func sendScroll(dx: Double, dy: Double, anchorX: Double?, anchorY: Double?, screenWidth: Int, screenHeight: Int) async throws {
         guard dx.isFinite, dy.isFinite, (dx != 0 || dy != 0), screenWidth > 0, screenHeight > 0 else { return }
 
+        let digitizer = try await directInput?.resolve()
+        // The injector may close while the connection actor hands back a bridge.
+        guard !isClosed else { throw DTUHIDConnectionError.closed }
+        if let digitizer {
+            // An older resolution can resume after a newer one installed its drag.
+            guard digitizer.isConnected else { throw DTUHIDConnectionError.disconnected }
+            if scrollDigitizer !== digitizer {
+                // The previous guest connection owned the previous touch-down.
+                resetScrollDrag()
+                scrollDigitizer = digitizer
+            }
+        }
         updateTouchTarget(width: screenWidth, height: screenHeight)
         // Finger moves opposite to content: scrolling content down = swipe up.
         let stepX = -(dx / Double(screenWidth)) * HIDInjector.scrollDragGain
@@ -646,7 +739,7 @@ actor HIDInjector {
             scrollAnchorY = aY
             scrollFingerX = aX
             scrollFingerY = aY
-            beginDrag(x: scrollFingerX, y: scrollFingerY)
+            try beginDrag(x: scrollFingerX, y: scrollFingerY)
             scrollDragActive = true
         }
 
@@ -657,29 +750,26 @@ actor HIDInjector {
         // Re-beginning at the anchor keeps the gesture hit-testing the same view.
         if nextX <= HIDInjector.scrollEdgeMargin || nextX >= 1 - HIDInjector.scrollEdgeMargin ||
             nextY <= HIDInjector.scrollEdgeMargin || nextY >= 1 - HIDInjector.scrollEdgeMargin {
-            rawSendTouch(type: "end", x: scrollFingerX, y: scrollFingerY)
+            try sendScrollContact(type: "end", x: scrollFingerX, y: scrollFingerY)
             scrollFingerX = scrollAnchorX
             scrollFingerY = scrollAnchorY
-            beginDrag(x: scrollFingerX, y: scrollFingerY)
+            try beginDrag(x: scrollFingerX, y: scrollFingerY)
             nextX = scrollFingerX + stepX
             nextY = scrollFingerY + stepY
         }
 
         scrollFingerX = clampFinger(nextX)
         scrollFingerY = clampFinger(nextY)
-        rawSendTouch(type: "move", x: scrollFingerX, y: scrollFingerY)
+        try sendScrollContact(type: "move", x: scrollFingerX, y: scrollFingerY)
 
-        // End the drag shortly after the wheel goes idle.
-        scrollEndWork?.cancel()
-        let work = DispatchWorkItem { [self] in
-            guard scrollDragActive else { return }
-            rawSendTouch(type: "end", x: scrollFingerX, y: scrollFingerY)
-            scrollDragActive = false
-        }
-        scrollEndWork = work
-
+        // Only the latest wheel event ends the drag and reports release failure.
+        let endToken = UUID()
+        scrollEndToken = endToken
         try? await Task.sleep(for: .seconds(HIDInjector.scrollGestureIdle))
-        work.perform()
+        guard !isClosed else { throw DTUHIDConnectionError.closed }
+        guard scrollEndToken == endToken else { return }
+        try sendScrollContact(type: "end", x: scrollFingerX, y: scrollFingerY)
+        resetScrollDrag()
     }
 
     /// Press an arbitrary hardware button identified by its HID (page, usage),
@@ -868,9 +958,21 @@ actor HIDInjector {
 
     func setDuoHelper(_ path: String) { duoBridge?.executable = path }
 
-    func close() {
+    func close() async {
+        guard !isClosed else { return }
+        isClosed = true
         unregisterStateNotifications()
+        if scrollDragActive {
+            do {
+                try sendScrollContact(type: "end", x: scrollFingerX, y: scrollFingerY)
+            } catch {
+                hidLog("[hid] Could not release scroll contact while closing: \(error)")
+            }
+        }
+        resetScrollDrag()
+        scrollDigitizer = nil
         duoBridge = nil
+        await directInput?.close()
     }
 
     private func updateTouchTarget(width: Int, height: Int) {
