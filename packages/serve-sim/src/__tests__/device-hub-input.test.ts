@@ -40,3 +40,11 @@ test("a failed suppression reset never restarts SpringBoard", async () => {
   })).rejects.toThrow("reset failed");
   expect(calls).toBe(2);
 });
+
+test("repair-input surfaces a clean timeout error instead of an unhandled rejection", async () => {
+  await expect(repairDeviceHubInput("DEVICE", async () => {
+    const err = new Error("Command failed: xcrun ... timed out");
+    (err as any).killed = true;
+    throw err;
+  })).rejects.toThrow(/simctl timed out after 15 s/);
+});
