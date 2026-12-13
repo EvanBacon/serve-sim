@@ -10,7 +10,7 @@
 **Priority (this cycle):** error-reproduction fields first (`coord_space`,
 `orientation`/`observed_orientation`, `frame`, `remapped`/`remap_expected`,
 `source`, `screen_changed`, `hid.state`, `inject.result`, `input.shadowed`,
-`ack`, `stream.stall`, `producer_live`, `ax.space`/`ax.element_count`), then performance timing spans as additive keys on the same entries
+`ack`, `stream.stall`, `producer_live`, `ax.space`/`ax.element_count`, `ax.panel`), then performance timing spans as additive keys on the same entries
 (`input.send_ms`, `stream.ttff_ms`, `stream.reconnect_ms`,
 `stream.producer_frame_age_ms`, `camera.helper_shutdown_ms`,
 `helper.uptime_ms`). Clipboard path for #174 follows the same pattern
@@ -18,9 +18,9 @@
 
 ## Proposed additive details keys (error reproduction)
 
-For silent failures (e.g. #103 infinite Connecting, #153 wrong coordinates, #264 post-repair AX 0x0):
+For silent failures (e.g. #266 Duo AX space mismatch, #264 post-repair AX 0x0, prior #103 infinite Connecting, #153 wrong coordinates):
 
-- `stream.stall` (bool): true when producer frames stop advancing while client is connected. Derived from existing `streamHealth`. Highest priority for #103.
+- `stream.stall` (bool): true when producer frames stop advancing while client is connected. Derived from existing `streamHealth`. (Lower priority now that #103 is closed.)
 - `producer_live` (bool): whether the native producer is still emitting.
 - `coord_space`: "display" | "native_portrait" at record time.
 - `orientation` / `observed_orientation`: from `screenConfig()` + dimension-swap observe path.
@@ -29,7 +29,8 @@ For silent failures (e.g. #103 infinite Connecting, #153 wrong coordinates, #264
 - `source`: "cli" | "web".
 - `screen_changed`: true only if content seed (not frameSeq alone) differs after the action; idle re-emits of identical frames do not count.
 - `hid.state`, `inject.result`, `input.shadowed` (Device Hub), `ack` (for fire-and-forget inputs).
-- `ax.space` / `ax.element_count`: after AX snapshot, so a post-`repair-input` 0x0 failure (#264) is visible from the event log alone.
+- `ax.space` / `ax.element_count`: after AX snapshot, so a post-`repair-input` 0x0 failure (#264) or Duo panel mismatch (#266) is visible from the event log alone.
+- `ax.panel`: "outer" | "inner" for foldables, so a mismatch with active display is explicit.
 
 These make the hang or mis-tap reproducible from the event log alone without pixel storage.
 
@@ -45,6 +46,8 @@ Additive millisecond keys on the same entries (no new kinds):
 - `repair.simctl_ms`: wall time of the full `repairDeviceHubInput` sequence (relevant to #265 timeouts).
 
 ## Maintenance notes
+
+**Maintenance (2026-12-13):** #103 closed (completed). New issue #266 (iPhone Duo unfolded: AX stays in outer 466x678 space so `tap @eN` ok-but-misses on inner panel). Proposed adding `ax.panel` alongside `ax.space`/`ax.element_count` for foldable mismatches. Error-repro fields (AX panel/space for #266/#264, input remap for remaining coordinate issues) and performance timing spans remain prioritized. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
 
 **Maintenance (2026-12-12):** #103 remains the highest-priority silent failure (infinite Connecting on 0.1.40+). New issues today: #265 (`repair-input` unhandled timeout on slow `simctl spawn` — draft fix in progress) and #264 (AX returns 0 elements / 0x0 space after `repair-input` until sim reboot with Device Hub closed). Proposed adding `ax.space`/`ax.element_count` and `repair.simctl_ms` to the error-repro and timing lists. Error-repro fields (including stream.stall / producer_live for #103, input fields for #153/#136, and AX fields for #264) and performance timing spans remain prioritized. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
 
