@@ -2852,7 +2852,13 @@ program
     const udid = opts.device ? resolveDevice(opts.device) : findBootedDevice();
     if (!udid) throw new Error("No booted simulator found.");
     const { repairDeviceHubInput } = await import("./device-hub-input");
-    const repaired = await repairDeviceHubInput(udid);
+    let repaired: boolean;
+    try {
+      repaired = await repairDeviceHubInput(udid);
+    } catch (err) {
+      console.error(`serve-sim: ${(err instanceof Error ? err.message : String(err)).trim()}`);
+      process.exit(1);
+    }
     console.log(repaired ? "Input repaired. Restart serve-sim to reconnect its guest services, then reopen your app." : "Input is not shadowed by Device Hub; no restart needed.");
   });
 

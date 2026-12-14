@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { isDeviceHubInputShadowed, repairDeviceHubInput } from "../device-hub-input";
 import { simctlArguments } from "../simctl";
 
@@ -39,4 +41,31 @@ test("a failed suppression reset never restarts SpringBoard", async () => {
     return "com.apple.coredevice.dtuhidd.active 1";
   })).rejects.toThrow("reset failed");
   expect(calls).toBe(2);
+});
+
+// #265: a slow `simctl spawn` hit execFile's timeout and the raw error escaped
+// as an unhandled stack trace. Use a real timed-out execFile so the test sees
+// the error shape Node produces (killed: true, signal: SIGTERM, code: null).
+const exec = promisify(execFile);
+async function stalledSimctl(): Promise<string> {
+  return (await exec("/bin/sleep", ["5"], { timeout: 20 })).stdout;
+}
+
+test("a stalled Device Hub probe fails with a one-line timeout error", async () => {
+  const err = await repairDeviceHubInput("DEVICE", stalledSimctl).catch((e: Error) => e);
+  expect(err).toBeInstanceOf(Error);
+  expect((err as Error).message).toBe("simctl timed out after 15 s; nothing was changed. Try again.");
+});
+
+test("a stall after clearing the flag tells you how to finish the repair", async () => {
+  let calls = 0;
+  const err = await repairDeviceHubInput("DEVICE", async () => {
+    if (++calls === 3) return stalledSimctl();
+    return "com.apple.coredevice.dtuhidd.active 1";
+  }).catch((e: Error) => e);
+  expect((err as Error).message).toBe(
+    "simctl timed out after 15 s mid-repair. Run repair-input again; if it reports input is not shadowed, finish with: " +
+      `xcrun ${simctlArguments(["spawn", "DEVICE", "launchctl", "kickstart", "-k", "system/com.apple.backboardd"]).join(" ")}`,
+  );
+  expect(calls).toBe(3);
 });
