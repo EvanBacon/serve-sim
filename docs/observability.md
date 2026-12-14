@@ -47,6 +47,8 @@ Additive millisecond keys on the same entries (no new kinds):
 
 ## Maintenance notes
 
+**Maintenance (2026-12-14):** No new issues. #266, #264, #265 remain open and triaged (bug); labels applied. Error-reproduction fields (`ax.panel`/`ax.space`/`ax.element_count` for Duo and post-repair AX failures, input remap fields) and performance timing spans (`repair.simctl_ms`, `input.send_ms`, stream timings) stay the top priority. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
+
 **Maintenance (2026-12-13):** #103 closed (completed). New issue #266 (iPhone Duo unfolded: AX stays in outer 466x678 space so `tap @eN` ok-but-misses on inner panel). Proposed adding `ax.panel` alongside `ax.space`/`ax.element_count` for foldable mismatches. Error-repro fields (AX panel/space for #266/#264, input remap for remaining coordinate issues) and performance timing spans remain prioritized. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
 
 **Maintenance (2026-12-12):** #103 remains the highest-priority silent failure (infinite Connecting on 0.1.40+). New issues today: #265 (`repair-input` unhandled timeout on slow `simctl spawn` — draft fix in progress) and #264 (AX returns 0 elements / 0x0 space after `repair-input` until sim reboot with Device Hub closed). Proposed adding `ax.space`/`ax.element_count` and `repair.simctl_ms` to the error-repro and timing lists. Error-repro fields (including stream.stall / producer_live for #103, input fields for #153/#136, and AX fields for #264) and performance timing spans remain prioritized. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
