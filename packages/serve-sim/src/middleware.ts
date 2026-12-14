@@ -2645,10 +2645,10 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
       return;
     }
-    if (requestPathname(helperTarget.upstreamPath) === "/stream.avcc") {
+    if (requestPathname(routed.helper.upstreamPath) === "/stream.avcc") {
       // The H.264 feed as one envelope per binary message. Same auth/origin
       // gate as `/ws` (applied below in the outer handleUpgrade).
-      if (attachAvccInProcess(req, socket, head, device)) return;
+      if (attachAvccInProcess(req, socket, head, routed.helperDevice)) return;
       socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
       return;
     }
