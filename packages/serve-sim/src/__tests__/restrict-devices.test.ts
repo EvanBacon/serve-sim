@@ -368,6 +368,64 @@ describe("restrictToDevices", () => {
   });
 });
 
+describe("a restricted preview's routes that read their own body", () => {
+  // The scope reads a restricted POST's body to find the simulators it
+  // names; a route that then reads the request stream itself must still get
+  // that body, not wait for one that was already consumed.
+  const UDID = "CCCCCCCC-0000-0000-0000-000000000003";
+
+  async function post(path: string, body: unknown): Promise<number> {
+    const opened: string[][] = [];
+    const middleware = simMiddleware({
+      basePath: "/",
+      device: UDID,
+      restrictToDevices: [UDID],
+      servesDevice: async () => true,
+      openUrlRunner: async (_file, args) => {
+        opened.push([...args]);
+        return { stdout: Buffer.alloc(0) };
+      },
+      pasteboardRunner: async () => ({ code: 1, stdout: Buffer.alloc(0), stderr: "no devicectl here" }),
+    });
+    const server = createServer((req, res) => void middleware(req, res));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      return await new Promise<number>((resolve, reject) => {
+        const req = request(
+          {
+            host: "127.0.0.1",
+            port,
+            path,
+            method: "POST",
+            headers: { "Content-Type": "application/json", Origin: `http://127.0.0.1:${port}` },
+            timeout: 2000,
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on("timeout", () => req.destroy(new Error(`no answer from ${path}`)));
+        req.on("error", reject);
+        req.end(JSON.stringify(body));
+      });
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+
+  test("/openurl", async () => {
+    expect(await post(`/openurl?device=${UDID}`, { url: "https://example.com" })).toBe(200);
+  });
+
+  test("/pasteboard", async () => {
+    // The fake devicectl fails, so the route answers 502 once it has read the text.
+    expect(await post(`/pasteboard?device=${UDID}`, { text: "hello" })).toBe(502);
+  });
+});
+
 describe("a request URL that does not parse", () => {
   // decodeURIComponent() rejects a helper path's `%E0`, and new URL() `//[`.
   // servePreview's own front server cannot parse `//[` either, so that one is

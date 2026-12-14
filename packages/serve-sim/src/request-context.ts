@@ -1,4 +1,5 @@
 import type { IncomingMessage } from "http";
+import { Readable } from "stream";
 
 export type BodyLimit = { max: number; size: (chunk: Buffer) => number };
 
@@ -48,6 +49,12 @@ export interface RequestContext {
    * Later calls get that same read.
    */
   body(limit?: BodyLimit): Promise<RequestBody>;
+  /**
+   * The request for a route that reads the body stream itself: `req` until
+   * `body()` has read it (a restricted scope's check does), then `req` with
+   * that body replayed, so the route does not wait on a drained stream.
+   */
+  stream(): IncomingMessage;
 }
 
 /**
@@ -73,6 +80,7 @@ export function requestContext(
     return null;
   }
   let body: Promise<RequestBody> | null = null;
+  let read: RequestBody | null = null;
   return {
     method: (req.method ?? "GET").toUpperCase(),
     rawUrl,
@@ -84,10 +92,37 @@ export function requestContext(
     helper,
     helperDevice: helper ? helper.device ?? selectedDevice : null,
     devtools: pathname.startsWith(`${mount.base}/devtools`),
-    body: (limit) => (body ??= kind === "upgrade"
+    body: (limit) => (body ??= (kind === "upgrade"
       ? Promise.resolve(parsedBody(""))
-      : readBody(req, limit ?? BODY_LIMITS[url.slice(mount.base.length)])),
+      : readBody(req, limit ?? BODY_LIMITS[url.slice(mount.base.length)])
+    ).then((result) => (read = result))),
+    stream: () => (read?.kind === "read" ? replayed(req, read.text) : req),
   };
+}
+
+const BODY_EVENTS = new Set<string | symbol>(["data", "end", "readable"]);
+const LISTENER_METHODS = new Set<string | symbol>(["on", "once", "off", "addListener", "removeListener", "prependListener"]);
+
+/**
+ * `req` with its already-read body readable again: the body's events and
+ * stream methods come from the replay, every other event (`aborted`,
+ * `close`) and field (headers, url, socket) from `req`.
+ */
+function replayed(req: IncomingMessage, text: string): IncomingMessage {
+  const replay = Readable.from(text ? [Buffer.from(text, "utf8")] : []);
+  const proxy: IncomingMessage = new Proxy(replay, {
+    get: (target, property) => {
+      if (LISTENER_METHODS.has(property)) {
+        return (event: string | symbol, listener: (...args: unknown[]) => void) => {
+          const emitter = BODY_EVENTS.has(event) ? target : req;
+          (emitter[property as "on"] as (e: string | symbol, l: (...args: unknown[]) => void) => unknown).call(emitter, event, listener);
+          return proxy;
+        };
+      }
+      return property in target ? Reflect.get(target, property) : Reflect.get(req, property);
+    },
+  }) as unknown as IncomingMessage;
+  return proxy;
 }
 
 /** The parsed JSON body; throws its parse error, or for a body over the cap. */

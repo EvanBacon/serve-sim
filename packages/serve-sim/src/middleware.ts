@@ -1684,7 +1684,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     if (request.helper) {
       // The device's helper endpoints are served from an in-process
       // NativeCapture/NativeHid DeviceSession.
-      if (serveHelperInProcess(req, res, request.helperDevice, request.helper.upstreamPath)) return;
+      if (serveHelperInProcess(request.stream(), res, request.helperDevice, request.helper.upstreamPath)) return;
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("No serve-sim device");
       return;
@@ -2386,14 +2386,14 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     // above); the text travels on stdin, never through a shell. See
     // pasteboard.ts. Inserting it is the client's follow-up Cmd+V.
     if (url === base + "/pasteboard" && req.method === "POST") {
-      handlePasteboardRequest(req, res, requestedDevice ?? options?.device ?? null);
+      handlePasteboardRequest(request.stream(), res, requestedDevice ?? options?.device ?? null);
       return;
     }
 
     // POST /openurl?device=<udid> — `{url}` → `simctl openurl` (fixed argv,
     // validated URL; see remote-actions.ts). Same auth gate as above.
     if (url === base + "/openurl" && req.method === "POST") {
-      handleOpenUrlRequest(req, res, requestedDevice ?? options?.device ?? null);
+      handleOpenUrlRequest(request.stream(), res, requestedDevice ?? options?.device ?? null);
       return;
     }
 
