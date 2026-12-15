@@ -112,6 +112,8 @@ serve-sim fold <deg> [-d udid]  Set a Duo hinge angle (0–180)
 serve-sim repair-input [-d udid]         Repair Device Hub input (restarts apps)
 serve-sim memory-warning [-d udid]    Simulate a memory warning
 serve-sim event-log [-d udid]         Show recent simulator events
+serve-sim state [-d udid]             Print device state as JSON
+                                      ({locked, frontmostApp}; null when unreadable)
 serve-sim exec <command...> [-d udid] Run a host shell command through a server
                                       started with --allow-exec. One argument
                                       is a shell line (exec "xcrun simctl list");
