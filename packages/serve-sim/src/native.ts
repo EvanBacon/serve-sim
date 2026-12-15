@@ -31,6 +31,7 @@ interface SimHIDHandle {
   button(button: string): Promise<boolean | void>;
   buttonHid(page: number, usage: number, phase: ButtonPhase): Promise<boolean | void>;
   key(type: KeyType, usage: number): Promise<void>;
+  usesGuestDigitizer?(): Promise<boolean>;
   scroll(dx: number, dy: number, anchorX: number, anchorY: number, w: number, hh: number): Promise<void>;
   digitalCrown(delta: number): Promise<void>;
   orientation(orientation: number): Promise<boolean>;
@@ -321,6 +322,7 @@ export class NativeHid {
   private readonly supportsHomeIndicator: () => boolean;
   private readonly isInputShadowed: () => boolean;
   private readonly handle: SimHIDHandle;
+  readonly usesGuestDigitizer?: () => Promise<boolean>;
   private readonly keys: KeySequencer;
   /**
    * Resolves once HID setup finished and the guest had time to pick up the
@@ -344,6 +346,9 @@ export class NativeHid {
     this.isInputShadowed = deps.isInputShadowed ?? (() => false);
     const bundled = (deps.bundledDuoHelper ?? bundledDuoHidHelperPath)();
     this.handle = new (deps.SimHID ?? load().SimHID)(udid, bundled);
+    if (process.env.SERVE_SIM_DTUHID === "1" && this.handle.usesGuestDigitizer) {
+      this.usesGuestDigitizer = this.handle.usesGuestDigitizer.bind(this.handle);
+    }
     this.keys = new KeySequencer(this.handle);
     const setup = this.handle.isFoldable();
     this.ready = setup.then(
