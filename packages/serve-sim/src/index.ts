@@ -24,6 +24,7 @@ import { gestureStepFrames, parseGestureSteps, type GestureStep } from "./gestur
 import { dirnameOf, isPortFree, servePreview } from "./runtime";
 import { killPortHolder } from "./ports";
 import { findBootedDevice, isInDeviceSet, resolveDevice } from "./device";
+import { deviceState } from "./device-state";
 import {
   authTokenFingerprint,
   classifyStaleState,
@@ -2896,6 +2897,12 @@ program
   .argument("<command...>", "Shell command line, or argv words to quote")
   .option(...deviceOpt)
   .action((command: string[], opts) => execCommand(execCommandLine(command), opts.device));
+
+program
+  .command("state")
+  .description("Print device state as JSON (lock state, frontmost app)")
+  .option(...deviceOpt)
+  .action((opts) => deviceState(opts.device));
 
 program
   .command("event-log")
