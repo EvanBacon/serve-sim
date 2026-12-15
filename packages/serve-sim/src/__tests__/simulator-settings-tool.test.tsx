@@ -2,8 +2,21 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { SimulatorSettingsTool, isIosRuntime, liveOnlyEventsPath } from "../client/components/simulator-settings-tool";
+import {
+  SimulatorSettingsTool,
+  TEXT_SIZE_CATEGORIES,
+  isIosRuntime,
+  liveOnlyEventsPath,
+} from "../client/components/simulator-settings-tool";
+import { CONTENT_SIZE_CATEGORIES } from "../ui-settings";
 import type { HostEventStream } from "../client/utils/exec";
+
+describe("text size slider", () => {
+  test("covers every size the CLI accepts, accessibility sizes included", () => {
+    expect([...TEXT_SIZE_CATEGORIES]).toEqual([...CONTENT_SIZE_CATEGORIES]);
+    expect(TEXT_SIZE_CATEGORIES).toHaveLength(12);
+  });
+});
 
 // The in-sim settings helper is an iOS-simulator Mach-O; spawning it inside a
 // watchOS / tvOS / visionOS runtime aborts in dyld. The panel gates on the
@@ -106,6 +119,14 @@ describe("SimulatorSettingsTool hardware keyboard switch", () => {
     await render();
     expect(keyboardSwitch()?.getAttribute("aria-checked")).toBe("true");
     expect(keyboardSwitch()?.disabled).toBe(false);
+  });
+
+  test("shows an accessibility text size on the slider instead of pinning it to a standard one", async () => {
+    status["text-size"] = "accessibility-large";
+    await render();
+    const slider = host.querySelector('input[aria-label="Text Size"]') as HTMLInputElement;
+    expect(slider.max).toBe("11");
+    expect(slider.value).toBe("8");
   });
 
   test("toggling sends the explicit value for the current device", async () => {

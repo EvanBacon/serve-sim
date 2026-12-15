@@ -19,9 +19,10 @@ import { Slider } from "./slider";
 // native options (appearance, contrast, text size) and the private-setter
 // ones (liquid glass, color filter, reduce motion, …) uniformly.
 
-// The slider spans the seven standard content-size categories (the
-// accessibility-extended range stays CLI-only); `extra-extra-extra-large` is
-// the maximum the control allows.
+// The slider spans every content-size category `simctl ui content_size`
+// accepts: the seven standard sizes, then the five accessibility sizes that
+// iOS Settings hides behind "Larger Accessibility Sizes". One slider, no extra
+// toggle.
 export const TEXT_SIZE_CATEGORIES = [
   "extra-small",
   "small",
@@ -30,6 +31,11 @@ export const TEXT_SIZE_CATEGORIES = [
   "extra-large",
   "extra-extra-large",
   "extra-extra-extra-large",
+  "accessibility-medium",
+  "accessibility-large",
+  "accessibility-extra-large",
+  "accessibility-extra-extra-large",
+  "accessibility-extra-extra-extra-large",
 ] as const;
 
 const TEXT_SIZE_DEBOUNCE_MS = 250;
@@ -440,13 +446,7 @@ export function SimulatorSettingsTool({
   const ready = state !== null;
   const shown = state ?? DEFAULT_STATE;
   const rawTextSizeIndex = TEXT_SIZE_CATEGORIES.indexOf(shown["text-size"] as never);
-  // CLI-set accessibility-range sizes exceed the slider; pin them to its max.
-  const textSizeIndex =
-    rawTextSizeIndex >= 0
-      ? rawTextSizeIndex
-      : shown["text-size"]?.startsWith("accessibility")
-        ? TEXT_SIZE_CATEGORIES.length - 1
-        : 3;
+  const textSizeIndex = rawTextSizeIndex >= 0 ? rawTextSizeIndex : 3;
 
   return (
     <CollapsibleSection
