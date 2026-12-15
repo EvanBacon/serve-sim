@@ -5,6 +5,7 @@ import {
   readDeviceState,
   type DeviceStateDeps,
 } from "../device-state";
+import { simctlArguments } from "../simctl";
 
 const UDID = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
 
@@ -55,7 +56,7 @@ describe("readDeviceState", () => {
       },
     }));
     expect(calls).toEqual([
-      ["xcrun", "simctl", "spawn", UDID, "notifyutil", "-g", LOCKSTATE_KEY],
+      ["xcrun", ...simctlArguments(["spawn", UDID, "notifyutil", "-g", LOCKSTATE_KEY])],
     ]);
   });
 
