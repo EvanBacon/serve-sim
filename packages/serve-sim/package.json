@@ -46,6 +46,7 @@
     "src/device-hub-input.ts",
     "src/device-pose.ts",
     "src/device-session.ts",
+    "src/device-state.ts",
     "src/devicekit-chrome.ts",
     "src/diagnostics-redact.ts",
     "src/doctor.ts",
