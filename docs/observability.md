@@ -47,6 +47,8 @@ Additive millisecond keys on the same entries (no new kinds):
 
 ## Maintenance notes
 
+**Maintenance (2026-12-16):** No new open issues. #266 (Duo AX panel mismatch), #264 (post-repair AX 0x0), #265 (repair-input timeout; has green PR #267) remain open and previously triaged. Labels still pending application. Error-reproduction fields (`ax.panel`/`ax.space`/`ax.element_count` for #266/#264, input remap fields) and performance timing spans (`repair.simctl_ms`, `input.send_ms`, stream timings) stay the top priority. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
+
 **Maintenance (2026-12-14):** No new issues. #266, #264, #265 remain open and triaged (bug); labels applied. Error-reproduction fields (`ax.panel`/`ax.space`/`ax.element_count` for Duo and post-repair AX failures, input remap fields) and performance timing spans (`repair.simctl_ms`, `input.send_ms`, stream timings) stay the top priority. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
 
 **Maintenance (2026-12-13):** #103 closed (completed). New issue #266 (iPhone Duo unfolded: AX stays in outer 466x678 space so `tap @eN` ok-but-misses on inner panel). Proposed adding `ax.panel` alongside `ax.space`/`ax.element_count` for foldable mismatches. Error-repro fields (AX panel/space for #266/#264, input remap for remaining coordinate issues) and performance timing spans remain prioritized. Design-only; no implementation this pass. CI on #162 still green (lint + typecheck).
