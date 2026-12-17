@@ -66,12 +66,24 @@ test("a stall after clearing the flag tells you how to finish the repair", async
     if (++calls === 3) return stalledSimctl();
     return "com.apple.coredevice.dtuhidd.active 1";
   }).catch((e: Error) => e);
-  expect((err as Error).message).toBe(
-    "simctl timed out after 15 s mid-repair. Run repair-input again; if it reports input is not shadowed, finish with: " +
-      `xcrun ${simctlArguments(["spawn", "DEVICE", "launchctl", "kickstart", "-k", "system/com.apple.backboardd"]).join(" ")}`,
+  const [prefix, command] = (err as Error).message.split("finish with: ");
+  expect(prefix).toBe(
+    "simctl timed out after 15 s mid-repair. Run repair-input again; if it reports input is not shadowed, ",
   );
+  // Compare parsed argv, not raw text: production shell-quotes a configured
+  // SERVE_SIM_DEVICE_SET, which may contain spaces or quotes.
+  expect(shellWords(command!)).toEqual([
+    "xcrun", ...simctlArguments(["spawn", "DEVICE", "launchctl", "kickstart", "-k", "system/com.apple.backboardd"]),
+  ]);
   expect(calls).toBe(3);
 });
+
+// Let /bin/sh parse a command line and return each resulting word.
+function shellWords(command: string): string[] {
+  const parsed = spawnSync("/bin/sh", ["-c", `set -- ${command}; printf '%s\\0' "$@"`], { encoding: "utf8" });
+  expect(parsed.status).toBe(0);
+  return parsed.stdout.split("\0").slice(0, -1);
+}
 
 // The mid-repair hint is meant to be pasted into a shell, so a device set
 // whose path has spaces or quotes must survive POSIX word splitting intact.
@@ -96,10 +108,7 @@ test("the mid-repair hint is a shell command that keeps the device set path whol
     expect(child.status).toBe(0);
     const command = child.stdout.trim().split("finish with: ")[1];
     expect(command).toStartWith("xcrun simctl --set ");
-    // Let /bin/sh parse the hint and print each resulting word NUL-terminated.
-    const parsed = spawnSync("/bin/sh", ["-c", `set -- ${command}; printf '%s\\0' "$@"`], { encoding: "utf8" });
-    expect(parsed.status).toBe(0);
-    expect(parsed.stdout.split("\0").slice(0, -1)).toEqual([
+    expect(shellWords(command!)).toEqual([
       "xcrun", "simctl", "--set", set, "spawn", "DEVICE", "launchctl", "kickstart", "-k", "system/com.apple.backboardd",
     ]);
   } finally {
