@@ -25,6 +25,7 @@ import {
   type RefState,
 } from "./ax-refs";
 import { clampSettleTimeout, waitForSettle, type SettleResult } from "./ax-settle";
+import { detectAxSpaceMismatch, type AxSpaceConfig, type AxSpaceMismatchWarning } from "./ax-space-check";
 import { debugAx } from "./debug";
 
 export interface AxAgentDeps {
@@ -34,6 +35,8 @@ export interface AxAgentDeps {
   contentFrames(): Promise<number | null>;
   /** Touch down at normalized (0..1) display coords, hold `holdMs`, release. */
   tap(point: { x: number; y: number }, holdMs: number): Promise<void>;
+  /** The device's /config (pixels, orientation, Duo hinge), for flagging an AX space mismatch. */
+  screenConfig?: () => AxSpaceConfig | null;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -62,7 +65,11 @@ export interface ActResult {
   target: { role: string; label?: string; center: { x: number; y: number } };
   settle: SettleReport | null;
   diff: AgentDiff | null;
+  /** Present only when the tree read the tap was aimed with looks wrong (see ax-space-check.ts). */
+  warnings?: AxSpaceMismatchWarning[];
 }
+
+export type AgentSnapshotResult = AgentSnapshot & { warnings?: AxSpaceMismatchWarning[] };
 
 const TAP_HOLD_MS = 40;
 const LONG_PRESS_HOLD_MS = 800;
@@ -119,6 +126,8 @@ export class AxAgent {
    * changed, so `act` can tap from the snapshot without another ~200 ms read.
    */
   private stateFrames: number | null = null;
+  /** AX space warning for the tree `state` was built from. */
+  private stateWarning: AxSpaceMismatchWarning | null = null;
   private all = false;
   private queue: Promise<unknown> = Promise.resolve();
   private pending = 0;
@@ -153,6 +162,16 @@ export class AxAgent {
     return snapshot;
   }
 
+  private spaceWarning(snapshot: AxSnapshot): AxSpaceMismatchWarning | null {
+    let config: AxSpaceConfig | null = null;
+    try {
+      config = this.deps.screenConfig?.() ?? null;
+    } catch {
+      return null;
+    }
+    return detectAxSpaceMismatch(snapshot, config);
+  }
+
   private frames(): Promise<number | null> {
     return this.deps.contentFrames().catch(() => null);
   }
@@ -180,14 +199,17 @@ export class AxAgent {
   }
 
   /** `GET /ax/snapshot`: refs for the current screen; becomes the session snapshot. */
-  snapshot(opts: { all?: boolean } = {}): Promise<AgentSnapshot> {
+  snapshot(opts: { all?: boolean } = {}): Promise<AgentSnapshotResult> {
     return this.serialize(async () => {
       const { snapshot, frames } = await this.freshWithFrames();
       this.all = opts.all === true;
       this.state = assignRefs(this.state, snapshot, { all: this.all });
       this.baseline = this.state;
       this.stateFrames = frames;
-      return agentSnapshot(this.state, { all: this.all });
+      this.stateWarning = this.spaceWarning(snapshot);
+      const result: AgentSnapshotResult = agentSnapshot(this.state, { all: this.all });
+      if (this.stateWarning) result.warnings = [this.stateWarning];
+      return result;
     });
   }
 
@@ -215,7 +237,17 @@ export class AxAgent {
       // refuse if it is gone. Never tap a guess. An unchanged frame counter
       // proves the screen is the snapshot's, so that read can be skipped.
       const live = this.stateFrames != null && (await this.frames()) === this.stateFrames;
-      const before = live && this.state ? this.state : assignRefs(this.state, await this.fresh(), { all: this.all });
+      let before: RefState;
+      let warning: AxSpaceMismatchWarning | null;
+      if (live && this.state) {
+        before = this.state;
+        warning = this.stateWarning;
+      } else {
+        const snapshot = await this.fresh();
+        before = assignRefs(this.state, snapshot, { all: this.all });
+        warning = this.spaceWarning(snapshot);
+      }
+      const warnings = warning ? { warnings: [warning] } : {};
       const entry = before.entries.get(lookup.entry.ref);
       if (!entry) {
         throw new AxAgentError(409, "stale_ref", staleRefMessage(lookup.entry.ref, lookup.entry.node));
@@ -239,7 +271,8 @@ export class AxAgent {
       this.stateFrames = null;
       if (request.settle !== true) {
         this.state = before;
-        return { ok: true, action, ref: entry.ref, target, settle: null, diff: null };
+        this.stateWarning = warning;
+        return { ok: true, action, ref: entry.ref, target, settle: null, diff: null, ...warnings };
       }
 
       const settled = await this.settleUntilQuiet(timeoutMs);
@@ -247,9 +280,10 @@ export class AxAgent {
       const after = latest ? assignRefs(before, latest, { all: this.all }) : before;
       this.state = after;
       this.stateFrames = latest ? (settled.lastFrames ?? null) : null;
+      this.stateWarning = latest ? this.spaceWarning(latest) : warning;
       const diff = latest ? diffSnapshots(this.baseline, after, { all: this.all }) : null;
       if (latest) this.baseline = after;
-      return { ok: true, action, ref: entry.ref, target, settle: report(settled), diff };
+      return { ok: true, action, ref: entry.ref, target, settle: report(settled), diff, ...warnings };
     });
   }
 
@@ -266,6 +300,7 @@ export class AxAgent {
       const after = assignRefs(this.state, latest, { all: this.all });
       const diff = diffSnapshots(this.baseline, after, { all: this.all });
       this.state = after;
+      this.stateWarning = this.spaceWarning(latest);
       this.baseline = after;
       this.stateFrames = settled.lastFrames ?? null;
       return { settle: report(settled), diff };
