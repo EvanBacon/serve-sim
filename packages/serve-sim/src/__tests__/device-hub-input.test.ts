@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { isDeviceHubInputShadowed, repairDeviceHubInput } from "../device-hub-input";
 import { simctlArguments } from "../simctl";
@@ -68,4 +71,38 @@ test("a stall after clearing the flag tells you how to finish the repair", async
       `xcrun ${simctlArguments(["spawn", "DEVICE", "launchctl", "kickstart", "-k", "system/com.apple.backboardd"]).join(" ")}`,
   );
   expect(calls).toBe(3);
+});
+
+// The mid-repair hint is meant to be pasted into a shell, so a device set
+// whose path has spaces or quotes must survive POSIX word splitting intact.
+test("the mid-repair hint is a shell command that keeps the device set path whole", () => {
+  const parent = mkdtempSync(join(tmpdir(), "serve-sim-hint-"));
+  try {
+    const set = join(parent, "Device Pool's set");
+    mkdirSync(set);
+    const module = join(import.meta.dir, "..", "device-hub-input.ts");
+    const script =
+      `const m = await import(${JSON.stringify(module)});` +
+      `let calls = 0;` +
+      `const err = await m.repairDeviceHubInput("DEVICE", async () => {` +
+      `  if (++calls === 3) throw Object.assign(new Error("timed out"), { killed: true });` +
+      `  return "com.apple.coredevice.dtuhidd.active 1";` +
+      `}).catch((e) => e);` +
+      `console.log(err.message);`;
+    const child = spawnSync("bun", ["-e", script], {
+      encoding: "utf8",
+      env: { ...process.env, SERVE_SIM_DEVICE_SET: set },
+    });
+    expect(child.status).toBe(0);
+    const command = child.stdout.trim().split("finish with: ")[1];
+    expect(command).toStartWith("xcrun simctl --set ");
+    // Let /bin/sh parse the hint and print each resulting word NUL-terminated.
+    const parsed = spawnSync("/bin/sh", ["-c", `set -- ${command}; printf '%s\\0' "$@"`], { encoding: "utf8" });
+    expect(parsed.status).toBe(0);
+    expect(parsed.stdout.split("\0").slice(0, -1)).toEqual([
+      "xcrun", "simctl", "--set", set, "spawn", "DEVICE", "launchctl", "kickstart", "-k", "system/com.apple.backboardd",
+    ]);
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
 });

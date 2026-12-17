@@ -10,6 +10,11 @@ const run = runWithTimeout(5000);
 const REPAIR_TIMEOUT_MS = 15_000;
 const key = "com.apple.coredevice.dtuhidd.active";
 
+/** POSIX-quotes an argument for a copy-paste hint; simple ones stay bare. */
+function shellQuote(arg: string): string {
+  return /^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`;
+}
+
 export function isDeviceHubInputShadowed(output: string): boolean {
   return output.trim() === `${key} 1`;
 }
@@ -46,7 +51,7 @@ export async function repairDeviceHubInput(udid: string, invoke: Run = runWithTi
     const limit = `simctl timed out after ${REPAIR_TIMEOUT_MS / 1000} s`;
     // Once the flag may be cleared, a rerun reads 0 and skips the backboardd restart.
     throw new Error(changing
-      ? `${limit} mid-repair. Run repair-input again; if it reports input is not shadowed, finish with: xcrun ${kickstart.join(" ")}`
+      ? `${limit} mid-repair. Run repair-input again; if it reports input is not shadowed, finish with: xcrun ${kickstart.map(shellQuote).join(" ")}`
       : `${limit}; nothing was changed. Try again.`);
   }
 }
