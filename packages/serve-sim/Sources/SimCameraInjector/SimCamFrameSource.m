@@ -27,6 +27,7 @@ static size_t kFrameHeight = 720;
 static const double kFrameRate = 30.0;
 
 static SimCamShmHeader *gShmHeader = NULL;
+static BOOL gCanSignalDemand = NO;
 static SimCamSurfaceTable *gSurfaceTable = NULL;
 static IOSurfaceRef gSurfaces[SIMCAM_SURFACE_RING];  // resolved from global IDs
 static uint64_t gLastSeenSeq = 0;
@@ -60,7 +61,7 @@ static void SimCamCacheFrame(CVPixelBufferRef pb) {
     if (oldCG) CGImageRelease(oldCG);
 }
 
-static CVPixelBufferRef SimCamAcquireCachedPB(void) CF_RETURNS_RETAINED {
+CVPixelBufferRef SimCamAcquireCachedPB(void) CF_RETURNS_RETAINED {
     NSLock *lock = SimCamFrameCacheLock();
     [lock lock];
     CVPixelBufferRef pb = gLastFramePB;
@@ -473,6 +474,31 @@ BOOL SimCamFrameSourceIsShmAttached(void) {
     return gShmHeader != NULL;
 }
 
+// The session owns its heartbeat, not vice versa. Releasing a running session
+// drops the timer even if the app never calls stopRunning. Use the main queue
+// for UIApplication state; the frame pump itself can run with no active input.
+void SimCamSetWebcamDemand(AVCaptureSession *session, BOOL active) {
+    if (!gCanSignalDemand) return;
+    static char timerKey;
+    dispatch_source_t timer = objc_getAssociatedObject(session, &timerKey);
+    if (!active) {
+        if (timer) dispatch_source_cancel(timer);
+        objc_setAssociatedObject(session, &timerKey, nil, OBJC_ASSOCIATION_RETAIN);
+        return;
+    }
+    if (timer) return;
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC, 15 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        if (atomic_load(&gShmHeader->webcamOnDemand) &&
+            UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+            atomic_fetch_add(&gShmHeader->demandSeq, 1);
+        }
+    });
+    objc_setAssociatedObject(session, &timerKey, timer, OBJC_ASSOCIATION_RETAIN);
+    dispatch_resume(timer);
+}
+
 void SimCamFrameSourceLoadImage(void) {
     const char *envPath = getenv("SIMCAM_IMAGE_PATH");
     NSString *path = envPath ? [NSString stringWithUTF8String:envPath] : nil;
@@ -513,7 +539,9 @@ void SimCamFrameSourceLoadImage(void) {
 void SimCamFrameSourceOpenShmIfRequested(void) {
     const char *shmName = getenv("SIMCAM_SHM_NAME");
     if (!shmName || !*shmName) return;
-    int fd = shm_open(shmName, O_RDONLY, 0);
+    int fd = shm_open(shmName, O_RDWR, 0);
+    BOOL writable = fd >= 0;
+    if (!writable) fd = shm_open(shmName, O_RDONLY, 0);
     if (fd < 0) {
         simcam_log(@"shm_open(%s) failed: %s", shmName, strerror(errno));
         return;
@@ -525,7 +553,7 @@ void SimCamFrameSourceOpenShmIfRequested(void) {
         close(fd);
         return;
     }
-    void *map = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+    void *map = mmap(NULL, size, writable ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (map == MAP_FAILED) {
         simcam_log(@"shm mmap failed: %s", strerror(errno));
@@ -569,6 +597,7 @@ void SimCamFrameSourceOpenShmIfRequested(void) {
     }
 
     gShmHeader = hdr;
+    gCanSignalDemand = writable && hdr->version >= 3;
     gSurfaceTable = table;
     kFrameWidth = hdr->width;
     kFrameHeight = hdr->height;

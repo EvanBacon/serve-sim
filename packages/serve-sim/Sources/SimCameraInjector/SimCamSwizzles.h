@@ -3,6 +3,9 @@
 #import <AVFoundation/AVFoundation.h>
 
 void SimCamInstallSwizzles(void);
+void SimCamInstallQR(void);
+void SimCamRefreshQR(AVCaptureOutput *output);
+void SimCamRemoveQR(AVCaptureOutput *output);
 
 // Shared with the other swizzle files.
 BOOL SimCamOutputAttachedToFakeSession(AVCaptureOutput *output);

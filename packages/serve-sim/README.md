@@ -284,6 +284,9 @@ Sources:
 - **placeholder** — animated programmatic frames (default).
 - **file** — image (PNG/JPEG/HEIC/…) or video (mp4/mov/m4v/webm/…). The CLI sniffs the kind from the extension and falls back to magic bytes for files without an extension.
 - **webcam** — live `AVCaptureDevice` (built-in, Continuity, external).
+- **webcam-on-demand** — `serve-sim camera <bundle-id> --webcam-on-demand [name]` opens the Mac webcam only while a foreground injected app runs a camera capture session. The helper stays alive but releases the webcam roughly 600–700 ms after the last session stops, backgrounds, or crashes. In VisionCamera, set `isActive` to `false` when scanning ends; removing a QR output alone leaves the session running. Use `camera status` to check `webcamRequested`, `webcamActive`, and any `webcamError`. `camera switch webcam-on-demand` restores this mode after a file or placeholder.
+
+Apps using `AVCaptureMetadataOutput` (including VisionCamera 5's `useObjectOutput` with `types: ["qr"]`) can scan QR codes from images, videos, or the webcam. SimCam uses Core Image to sample the feed up to five times per second and delivers results on the app's metadata delegate queue. Only QR codes are supported. Try `serve-sim camera <bundle-id> --file ~/Downloads/qr.png --mirror off`.
 
 Movies an app records from the injected camera (`AVCaptureMovieFileOutput`, as in expo-camera's `recordAsync` and VisionCamera) are video-only: they have no audio track, even with `recordAsync({ mute: false })`.
 

@@ -46,7 +46,7 @@ const RESULT_TIMEOUT_MS = ON_CI ? 12_000 : 10_000;
 const TERMINATE_TIMEOUT_MS = 5_000;
 const BEFORE_ALL_TIMEOUT_MS = 120_000;
 const AFTER_ALL_TIMEOUT_MS = 30_000;
-// 17 tests x 45s plus hooks, twice with the runner's retry, would overrun the
+// 18 tests x 45s plus hooks, twice with the runner's retry, would overrun the
 // 25-minute job on a wedged sim. After this many launch failures or missing
 // results in a row, fail the rest at once.
 const MAX_CONSECUTIVE_STALLS = 3;
@@ -98,6 +98,7 @@ function launchdJob(timeoutMs: number): string {
 async function runTestApp(
   mode:
     | "graph"
+    | "qr-metadata"
     | "teardown"
     | "automatic-recording"
     | "manual-recording"
@@ -144,6 +145,7 @@ async function runTestApp(
         ...process.env,
         SIMCTL_CHILD_DYLD_INSERT_LIBRARIES: DYLIB,
         SIMCTL_CHILD_SIMCAM_CONNECTION_TEST_MODE: mode,
+        ...(mode === "qr-metadata" && { SIMCTL_CHILD_SIMCAM_IMAGE_PATH: join(buildDir!, "qr.png") }),
       },
     });
   } catch (e) {
@@ -202,6 +204,18 @@ describeIfSimulator("synthetic camera connection graph", () => {
     buildDir = mkdtempSync(join(tmpdir(), "serve-sim-camera-connection-test-"));
     const appDir = join(buildDir, "SimCameraConnectionTest.app");
     execFileSync("mkdir", ["-p", appDir]);
+
+    // Keep the whole code inside SimCam's 16:9 crop, with a white quiet zone.
+    steps.run("QR fixture", (timeout) => execFileSync("xcrun", ["swift", "-e", `
+      import CoreImage
+      import Foundation
+      let qr = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": Data("serve-sim-qr".utf8)])!.outputImage!
+      let code = qr.transformed(by: CGAffineTransform(scaleX: 12, y: 12))
+      let frame = CGRect(x: code.extent.midX - 320, y: code.extent.midY - 180, width: 640, height: 360)
+      let image = code.composited(over: CIImage(color: .white)).cropped(to: frame)
+      try CIContext().writePNGRepresentation(of: image, to: URL(fileURLWithPath: CommandLine.arguments[1]),
+                                             format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+    `, join(buildDir!, "qr.png")], { timeout }));
 
     const sdk = steps.run("sdk path", (timeout) => execFileSync("xcrun", ["--sdk", "iphonesimulator", "--show-sdk-path"], {
       encoding: "utf-8",
@@ -277,6 +291,10 @@ describeIfSimulator("synthetic camera connection graph", () => {
 
   test("preserves no-connections state until the explicit connection is added", async () => {
     await runTestApp("graph");
+  }, TEST_TIMEOUT_MS);
+
+  test("decodes a QR frame through an explicit metadata connection (VisionCamera 5)", async () => {
+    await runTestApp("qr-metadata");
   }, TEST_TIMEOUT_MS);
 
   test("deallocates automatic metadata and video outputs without crashing", async () => {

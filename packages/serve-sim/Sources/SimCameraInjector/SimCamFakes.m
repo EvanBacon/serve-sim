@@ -315,8 +315,6 @@ NSArray<AVCaptureDevice *> *SimCamFakeDevices(void) {
 - (AVCaptureVideoOrientation)_videoOrientation;
 @end
 
-static AVCaptureInputPort *SimCamFakeInputPortForInput(AVCaptureInput *input, AVCaptureDevicePosition position);
-
 @implementation SimCamFakeConnection {
     __weak AVCaptureOutput *_outputRef;
     AVCaptureDevicePosition _position;
@@ -344,7 +342,10 @@ static AVCaptureInputPort *SimCamFakeInputPortForInput(AVCaptureInput *input, AV
 - (AVCaptureOutput *)output { return _outputRef; }
 - (NSArray *)inputPorts {
     AVCaptureInput *input = SimCamOutputInput(_outputRef) ?: SimCamFakeInputForPosition(_position);
-    return SimCamFakePortsForInput(input);
+    for (AVCaptureInputPort *port in SimCamFakePortsForInput(input)) {
+        if ([port.mediaType isEqualToString:self.mediaType]) return @[port];
+    }
+    return @[];
 }
 - (AVCaptureInput *)input { return SimCamOutputInput(_outputRef) ?: SimCamFakeInputForPosition(_position); }
 - (AVCaptureVideoPreviewLayer *)videoPreviewLayer { return nil; }
@@ -352,7 +353,9 @@ static AVCaptureInputPort *SimCamFakeInputPortForInput(AVCaptureInput *input, AV
 - (void)setEnabled:(BOOL)e { _enabled = e; }
 - (BOOL)isActive { return YES; }
 - (NSArray *)audioChannels { return @[]; }
-- (AVMediaType)mediaType { return AVMediaTypeVideo; }
+- (AVMediaType)mediaType {
+    return [_outputRef isKindOfClass:AVCaptureMetadataOutput.class] ? AVMediaTypeMetadataObject : AVMediaTypeVideo;
+}
 
 - (AVCaptureDevice *)sourceDevice { return SimCamFakeDeviceForPosition(_position); }
 - (AVCaptureDeviceType)sourceDeviceType { return AVCaptureDeviceTypeBuiltInWideAngleCamera; }
@@ -469,6 +472,7 @@ AVCaptureConnection *SimCamFakeConnectionForOutput(AVCaptureOutput *out) {
 #pragma mark - SimCamFakeInputPort
 
 @interface SimCamFakeInputPort : AVCaptureInputPort
+@property (nonatomic) BOOL metadata;
 @end
 
 @implementation SimCamFakeInputPort {
@@ -487,16 +491,16 @@ AVCaptureConnection *SimCamFakeConnectionForOutput(AVCaptureOutput *out) {
     return p;
 }
 - (AVCaptureInput *)input { return _inputRef; }
-- (AVMediaType)mediaType { return AVMediaTypeVideo; }
+- (AVMediaType)mediaType { return _metadata ? AVMediaTypeMetadataObject : AVMediaTypeVideo; }
 - (AVCaptureDeviceType)sourceDeviceType { return AVCaptureDeviceTypeBuiltInWideAngleCamera; }
 - (AVCaptureDevicePosition)sourceDevicePosition { return _position; }
-- (CMFormatDescriptionRef)formatDescription { return SimCamSharedFakeFormat().formatDescription; }
+- (CMFormatDescriptionRef)formatDescription { return _metadata ? NULL : SimCamSharedFakeFormat().formatDescription; }
 - (BOOL)isEnabled { return YES; }
 - (void)setEnabled:(BOOL)enabled { (void)enabled; }
 @end
 
 static char kSimCamOutputInputRefKey;
-static char kSimCamFakeInputPortKey;
+static char kSimCamFakeInputPortsKey;
 
 void SimCamSetOutputInput(AVCaptureOutput *out, AVCaptureInput *input) {
     if (!out) return;
@@ -515,22 +519,19 @@ AVCaptureInput *SimCamOutputInput(AVCaptureOutput *out) {
     return ref.target;
 }
 
-static AVCaptureInputPort *SimCamFakeInputPortForInput(AVCaptureInput *input, AVCaptureDevicePosition position) {
-    if (!input) return nil;
-    AVCaptureInputPort *port = objc_getAssociatedObject(input, &kSimCamFakeInputPortKey);
-    if (!port) {
-        port = (AVCaptureInputPort *)[SimCamFakeInputPort portForInput:input position:position];
-        if (port) {
-            objc_setAssociatedObject(input, &kSimCamFakeInputPortKey, port, OBJC_ASSOCIATION_RETAIN);
-        }
-    }
-    return port;
-}
-
 NSArray<AVCaptureInputPort *> *SimCamFakePortsForInput(AVCaptureInput *input) {
     if (!SimCamIsFakeInput(input)) return @[];
-    AVCaptureInputPort *port = SimCamFakeInputPortForInput(input, SimCamPositionOf(input));
-    return port ? @[port] : @[];
+    @synchronized (input) {
+        NSArray *ports = objc_getAssociatedObject(input, &kSimCamFakeInputPortsKey);
+        if (ports) return ports;
+        AVCaptureDevicePosition position = SimCamPositionOf(input);
+        SimCamFakeInputPort *video = [SimCamFakeInputPort portForInput:input position:position];
+        SimCamFakeInputPort *metadata = [SimCamFakeInputPort portForInput:input position:position];
+        metadata.metadata = YES;
+        ports = @[video, metadata];
+        objc_setAssociatedObject(input, &kSimCamFakeInputPortsKey, ports, OBJC_ASSOCIATION_RETAIN);
+        return ports;
+    }
 }
 
 #pragma mark - SimCamFakeInput marking
