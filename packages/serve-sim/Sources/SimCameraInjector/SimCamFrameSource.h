@@ -22,5 +22,7 @@
 
 void SimCamFrameSourceLoadImage(void);
 void SimCamFrameSourceOpenShmIfRequested(void);
+CVPixelBufferRef SimCamAcquireCachedPB(void) CF_RETURNS_RETAINED;
 
 BOOL SimCamFrameSourceIsShmAttached(void);
+void SimCamSetWebcamDemand(AVCaptureSession *session, BOOL active);

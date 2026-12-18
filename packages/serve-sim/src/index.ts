@@ -1934,6 +1934,7 @@ function detectMediaKind(filePath: string): "image" | "video" | null {
 function resolveSourceArg(opts: {
   file?: string;
   webcam?: string | true;
+  webcamOnDemand?: boolean;
 }): ResolvedSource {
   if (opts.file) {
     const abs = resolve(opts.file);
@@ -1944,7 +1945,10 @@ function resolveSourceArg(opts: {
     return { kind, arg: abs };
   }
   if (opts.webcam) {
-    return { kind: "webcam", arg: typeof opts.webcam === "string" ? opts.webcam : undefined };
+    return {
+      kind: opts.webcamOnDemand ? "webcam-on-demand" : "webcam",
+      arg: typeof opts.webcam === "string" ? opts.webcam : undefined,
+    };
   }
   return { kind: "placeholder" };
 }
@@ -1963,6 +1967,9 @@ async function ensureHelperWithSource(opts: {
       source: opts.source.kind,
       arg: opts.source.arg,
     });
+    if (!reply.ok && opts.source.kind === "webcam-on-demand" && reply.error === "unknown source") {
+      throw new Error("The running helper predates on-demand mode. Run `serve-sim camera --stop-webcam` for this device, then relaunch.");
+    }
     if (!reply.ok) throw new Error(reply.error || "helper rejected switch");
     return {
       helperPid: Number(readFileSync(helperPidFile(opts.udid), "utf-8").trim()),
@@ -2012,6 +2019,7 @@ async function camera(args: string[]) {
   let deviceArg: string | undefined;
   let filePath: string | undefined;
   let webcam: string | true | undefined;
+  let webcamOnDemand = false;
   let stopWebcam = false;
   let listWebcams = false;
   let forceBuild = false;
@@ -2027,7 +2035,12 @@ async function camera(args: string[]) {
       filePath = args[++i];
       continue;
     }
-    if (a === "--webcam") {
+    if (a === "--webcam" || a === "--webcam-on-demand") {
+      if (webcam && webcamOnDemand !== (a === "--webcam-on-demand")) {
+        console.error("Pick one webcam mode: --webcam or --webcam-on-demand.");
+        process.exit(1);
+      }
+      webcamOnDemand = a === "--webcam-on-demand";
       const next = args[i + 1];
       if (next && !next.startsWith("-")) { webcam = next; i++; }
       else { webcam = true; }
@@ -2049,7 +2062,7 @@ async function camera(args: string[]) {
     if (a === "--no-mirror") { mirror = "off"; continue; }
     if (a === "--help" || a === "-h") {
       console.log(`Usage: serve-sim camera <bundle-id> [-d udid] [source-options] [--build]
-       serve-sim camera switch <placeholder|webcam|file> [arg] [-d udid]
+       serve-sim camera switch <placeholder|webcam|webcam-on-demand|file> [arg] [-d udid]
        serve-sim camera mirror <auto|on|off> [-d udid]
        serve-sim camera --list-webcams
        serve-sim camera --stop-webcam [-d udid]
@@ -2064,6 +2077,7 @@ the feed without relaunching the app.
 Source options (pick one; default is placeholder):
   -f, --file <path>          Image or video file (kind auto-detected)
       --webcam [name]        Live host webcam (default: built-in front camera)
+      --webcam-on-demand [name]  Use the webcam only during foreground camera sessions
 
 Other:
   -d, --device <udid|name>   Target a specific simulator (default: booted)
@@ -2079,6 +2093,7 @@ Other:
 Examples:
   serve-sim camera com.acme.MyApp                            # placeholder feed
   serve-sim camera com.acme.MyApp --webcam                   # default webcam
+  serve-sim camera com.acme.MyApp --webcam-on-demand         # release when idle
   serve-sim camera com.acme.MyApp --webcam "MacBook Pro Camera"
   serve-sim camera com.acme.MyApp --file ~/Pictures/face.png # static image
   serve-sim camera com.acme.MyApp --file ~/Movies/loop.mp4   # looping video
@@ -2155,7 +2170,7 @@ Examples:
     let wanted = filtered[1];
     let arg: string | undefined = filtered[2];
     // `camera switch /path/to/clip.mov` — sniff the file and pick the kind.
-    if (wanted && wanted !== "placeholder" && wanted !== "webcam"
+    if (wanted && wanted !== "placeholder" && wanted !== "webcam" && wanted !== "webcam-on-demand"
         && wanted !== "image" && wanted !== "video"
         && wanted !== "file") {
       const candidate = resolve(wanted);
@@ -2174,8 +2189,8 @@ Examples:
       }
       wanted = detected;
     }
-    if (!wanted || (wanted !== "placeholder" && wanted !== "webcam" && wanted !== "image" && wanted !== "video")) {
-      console.error("Usage: serve-sim camera switch <placeholder|webcam|file> [arg] [-d udid]");
+    if (!wanted || (wanted !== "placeholder" && wanted !== "webcam" && wanted !== "webcam-on-demand" && wanted !== "image" && wanted !== "video")) {
+      console.error("Usage: serve-sim camera switch <placeholder|webcam|webcam-on-demand|file> [arg] [-d udid]");
       process.exit(1);
     }
     if ((wanted === "image" || wanted === "video") && arg) arg = resolve(arg);
@@ -2232,7 +2247,7 @@ Examples:
   }
 
   if (filePath && webcam) {
-    console.error("Pick one source: --file or --webcam, not both.");
+    console.error("Pick one source: --file, --webcam, or --webcam-on-demand.");
     process.exit(1);
   }
 
@@ -2248,7 +2263,7 @@ Examples:
   // the dylib reads from a single shm wire format regardless of source.
   let source: ResolvedSource;
   try {
-    source = resolveSourceArg({ file: filePath, webcam });
+    source = resolveSourceArg({ file: filePath, webcam, webcamOnDemand });
   } catch (e: any) {
     console.error(e?.message ?? String(e));
     process.exit(1);

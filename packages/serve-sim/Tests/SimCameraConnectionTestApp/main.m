@@ -107,6 +107,34 @@ static void RunExplicitConnectionCheck(void) {
     WriteResult(YES, @"No connection before addConnection; exact connection exposed after addConnection");
 }
 
+#pragma mark - QR metadata
+
+static AVCaptureSession *qrSession;
+
+static void RunQRCheck(id<AVCaptureMetadataOutputObjectsDelegate> delegate) {
+    AVCaptureDeviceInput *input = FakeCameraInput(AVCaptureDevicePositionBack);
+    AVCaptureInputPort *metadata = nil;
+    for (AVCaptureInputPort *port in input.ports) {
+        if ([port.mediaType isEqualToString:AVMediaTypeMetadataObject]) metadata = port;
+    }
+    if (!metadata) WriteResult(NO, @"Missing camera metadata port");
+
+    qrSession = [AVCaptureSession new];
+    qrSession.sessionPreset = AVCaptureSessionPresetInputPriority;
+    [qrSession addInputWithNoConnections:input];
+    AVCaptureMetadataOutput *output = [AVCaptureMetadataOutput new];
+    [qrSession addOutputWithNoConnections:output];
+    if (![output.availableMetadataObjectTypes containsObject:AVMetadataObjectTypeQRCode]) {
+        WriteResult(NO, @"QR is not available on the attached output");
+    }
+    [output setMetadataObjectsDelegate:delegate queue:dispatch_get_main_queue()];
+    output.metadataObjectTypes = @[AVMetadataObjectTypeQRCode];
+    AVCaptureConnection *connection = [[AVCaptureConnection alloc] initWithInputPorts:@[metadata] output:output];
+    if (![qrSession canAddConnection:connection]) WriteResult(NO, @"Could not connect the metadata port");
+    [qrSession addConnection:connection];
+    [qrSession startRunning];
+}
+
 #pragma mark - Teardown
 
 // Weak handles to the objects released by the teardown exercise. The test only
@@ -171,6 +199,14 @@ static BOOL ExerciseAutomaticOutputTeardown(
             *message = @"Automatic outputs did not each expose one connection";
             return NO;
         }
+        if (![metadataOutput connectionWithMediaType:AVMediaTypeMetadataObject] ||
+            [metadataOutput connectionWithMediaType:AVMediaTypeVideo] ||
+            ![videoOutput connectionWithMediaType:AVMediaTypeVideo] ||
+            [videoOutput connectionWithMediaType:AVMediaTypeMetadataObject]) {
+            *message = @"Automatic connections did not separate metadata and video ports";
+            return NO;
+        }
+        metadataOutput.metadataObjectTypes = @[AVMetadataObjectTypeQRCode];
 
         [session startRunning];
         [session stopRunning];
@@ -980,6 +1016,25 @@ static void RunFormatDescription(void) {
 
 @implementation SimCameraConnectionTestDelegate
 
+- (void)captureOutput:(AVCaptureOutput *)output
+    didOutputMetadataObjects:(NSArray<AVMetadataObject *> *)objects
+              fromConnection:(AVCaptureConnection *)connection {
+    AVMetadataMachineReadableCodeObject *code = (AVMetadataMachineReadableCodeObject *)objects.firstObject;
+    if (![NSThread isMainThread] || [output connectionWithMediaType:AVMediaTypeMetadataObject] != connection ||
+        ![code isKindOfClass:AVMetadataMachineReadableCodeObject.class] ||
+        ![code.type isEqualToString:AVMetadataObjectTypeQRCode] || ![code.stringValue isEqualToString:@"serve-sim-qr"] ||
+        code.corners.count != 4 || !CGRectContainsPoint(code.bounds, CGPointMake(0.5, 0.5)) ||
+        !CGRectContainsRect(CGRectMake(0, 0, 1, 1), code.bounds)) {
+        WriteResult(NO, @"Unexpected QR callback, payload, or normalized geometry");
+    }
+    AVCaptureMetadataOutput *metadata = (AVCaptureMetadataOutput *)output;
+    metadata.metadataObjectTypes = @[];
+    if (metadata.metadataObjectTypes.count) WriteResult(NO, @"Clearing metadata types left QR enabled");
+    [qrSession removeOutput:metadata];
+    [qrSession stopRunning];
+    WriteResult(YES, @"Decoded QR through the metadata delegate");
+}
+
 - (BOOL)application:(UIApplication *)application
     didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     (void)application;
@@ -989,6 +1044,7 @@ static void RunFormatDescription(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             if ([mode isEqualToString:@"graph"]) RunExplicitConnectionCheck();
+            else if ([mode isEqualToString:@"qr-metadata"]) RunQRCheck(self);
             else if ([mode isEqualToString:@"teardown"]) RunTeardownCheck(self);
             else if ([mode isEqualToString:@"automatic-recording"]) RunAutomaticConnectionsRecording();
             else if ([mode isEqualToString:@"manual-recording"]) RunManualConnectionsRecording();

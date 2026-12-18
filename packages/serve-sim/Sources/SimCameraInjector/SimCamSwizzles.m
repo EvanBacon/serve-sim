@@ -344,6 +344,7 @@ static AVCaptureInput *SimCamFirstFakeInputForSession(AVCaptureSession *s) {
 // look disconnected during client-side session configuration checks.
 static void SimCamUnmarkOutputAttachedToFakeSession(AVCaptureOutput *output) {
     if (!output) return;
+    SimCamRemoveQR(output);
     SimCamFakeMovieOutputLeftSession(output);
     objc_setAssociatedObject(output, &kSimCamOutputAttachedToFakeSessionKey, nil, OBJC_ASSOCIATION_RETAIN);
     objc_setAssociatedObject(output, &kSimCamOutputSessionKey, nil, OBJC_ASSOCIATION_RETAIN);
@@ -466,6 +467,7 @@ static void SimCamTrackInput(AVCaptureSession *s, AVCaptureInput *input,
     SimCamSetPosition(s, p);
     SimCamMarkCameraInUse();
     SimCamMarkSessionUsingFakeCamera(s, YES);
+    if (s.running) SimCamSetWebcamDemand(s, YES);
     SimCamRefreshAttachedOutputInputsForSession(s);
     if (automaticConnections) SimCamAddAutomaticConnections(s);
     simcam_log(@"%@: fake input (%@) — tracked (count=%lu), skipping native add",
@@ -476,6 +478,24 @@ static void SimCamTrackInput(AVCaptureSession *s, AVCaptureInput *input,
 @interface AVCaptureSession (SimCam)
 @end
 @implementation AVCaptureSession (SimCam)
+// VisionCamera sets inputPriority before attaching the input. Forwarding it
+// builds a real empty capture graph on iOS 18 and emits OSStatus -12782.
+static char inputPriorityKey;
+- (void)simcam_setSessionPreset:(AVCaptureSessionPreset)preset {
+    if (SimCamCameraIsInUse() && [preset isEqualToString:AVCaptureSessionPresetInputPriority]
+        && self.inputs.count == 0) {
+        objc_setAssociatedObject(self, &inputPriorityKey, @YES, OBJC_ASSOCIATION_RETAIN);
+        return;
+    }
+    objc_setAssociatedObject(self, &inputPriorityKey, nil, OBJC_ASSOCIATION_RETAIN);
+    [self simcam_setSessionPreset:preset];
+}
+- (AVCaptureSessionPreset)simcam_sessionPreset {
+    if (objc_getAssociatedObject(self, &inputPriorityKey)) {
+        return AVCaptureSessionPresetInputPriority;
+    }
+    return [self simcam_sessionPreset];
+}
 - (void)simcam_addInput:(AVCaptureInput *)input {
     SimCamTrackInput(self, input, YES, @"addInput");
 }
@@ -495,7 +515,10 @@ static void SimCamTrackInput(AVCaptureSession *s, AVCaptureInput *input,
     SimCamRemoveConnectionsForInput(self, input);
     [tracked removeObject:input];
     SimCamRefreshAttachedOutputInputsForSession(self);
-    if (!SimCamFirstFakeInputForSession(self)) SimCamMarkSessionUsingFakeCamera(self, NO);
+    if (!SimCamFirstFakeInputForSession(self)) {
+        SimCamSetWebcamDemand(self, NO);
+        SimCamMarkSessionUsingFakeCamera(self, NO);
+    }
     simcam_log(@"removeInput: %@ — untracked (count=%lu)",
         NSStringFromClass([input class]), (unsigned long)tracked.count);
 }
@@ -573,6 +596,7 @@ static void SimCamTrackInput(AVCaptureSession *s, AVCaptureInput *input,
     }
     AVCaptureOutput *output = c.output;
     SimCamRecordConnection(self, c);
+    SimCamRefreshQR(output);
     simcam_log(@"addConnection: tracked input (session=%p, conn=%p, output=%p)", self, c, output);
 }
 - (void)simcam_removeConnection:(AVCaptureConnection *)c {
@@ -581,6 +605,7 @@ static void SimCamTrackInput(AVCaptureSession *s, AVCaptureInput *input,
         return;
     }
     [SimCamSessionTrackedConnections(self) removeObject:c];
+    SimCamRefreshQR(c.output);
     simcam_log(@"removeConnection: tracked input (session=%p, conn=%p, output=%p)", self, c, c.output);
 }
 - (NSArray<AVCaptureInput *> *)simcam_inputs {
@@ -620,6 +645,7 @@ static void SimCamTrackInput(AVCaptureSession *s, AVCaptureInput *input,
 }
 - (void)simcam_startRunning {
     objc_setAssociatedObject(self, &kSimCamSessionRunningKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    SimCamSetWebcamDemand(self, SimCamFirstFakeInputForSession(self) != nil);
     SimCamMarkCameraInUse();
     NSUInteger inCount =
         ((NSArray *)objc_getAssociatedObject(self, &kSimCamSessionInputsKey)).count;
@@ -639,6 +665,7 @@ static void SimCamTrackInput(AVCaptureSession *s, AVCaptureInput *input,
 }
 - (void)simcam_stopRunning {
     objc_setAssociatedObject(self, &kSimCamSessionRunningKey, @NO, OBJC_ASSOCIATION_RETAIN);
+    SimCamSetWebcamDemand(self, NO);
     SimCamStopOutputRecordings(objc_getAssociatedObject(self, &kSimCamSessionOutputsKey), self);
     simcam_log(@"stopRunning intercepted");
     [self willChangeValueForKey:@"running"];
@@ -1211,6 +1238,7 @@ static void SimCamInstallPickerSwizzles(void); // defined below
 
 void SimCamInstallSwizzles(void) {
     SimCamRecordCaptureImage();
+    SimCamInstallQR();
     Class dev = [AVCaptureDevice class];
     SwizzleClassMethod(dev,
         @selector(defaultDeviceWithDeviceType:mediaType:position:),
@@ -1239,6 +1267,8 @@ void SimCamInstallSwizzles(void) {
     SwizzleInstanceMethod(input, @selector(ports), @selector(simcam_ports));
 
     Class sess = [AVCaptureSession class];
+    SwizzleInstanceMethod(sess, @selector(sessionPreset), @selector(simcam_sessionPreset));
+    SwizzleInstanceMethod(sess, @selector(setSessionPreset:), @selector(simcam_setSessionPreset:));
     SwizzleInstanceMethod(sess, @selector(addInput:), @selector(simcam_addInput:));
     SwizzleInstanceMethod(sess, @selector(canAddInput:), @selector(simcam_canAddInput:));
     SwizzleInstanceMethod(sess, @selector(addOutput:), @selector(simcam_addOutput:));
