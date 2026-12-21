@@ -43,10 +43,8 @@
 static char kSimCamQREnabledKey;
 static char kSimCamQRTimerKey;
 
-static void SimCamStopQR(AVCaptureOutput *output) {
-    dispatch_source_t timer = objc_getAssociatedObject(output, &kSimCamQRTimerKey);
-    if (!timer) return;
-    dispatch_source_cancel(timer);
+void SimCamStopQR(AVCaptureOutput *output) {
+    if (![output isKindOfClass:AVCaptureMetadataOutput.class]) return;
     objc_setAssociatedObject(output, &kSimCamQRTimerKey, nil, OBJC_ASSOCIATION_RETAIN);
 }
 
@@ -56,8 +54,13 @@ void SimCamRemoveQR(AVCaptureOutput *output) {
     objc_setAssociatedObject(output, &kSimCamQREnabledKey, nil, OBJC_ASSOCIATION_RETAIN);
 }
 
-// An explicit connection can be added after the app selects QR, or removed
-// without removing the output. Resolve it on the configuration thread.
+// Each timer identifies one connection generation. The configuration thread
+// invalidates it before removal, so neither worker queue needs to enumerate
+// the session's mutable connection array (and reusing a connection is safe).
+static BOOL CurrentQR(AVCaptureMetadataOutput *output, SimCamTimer *timer) {
+    return timer && timer == objc_getAssociatedObject(output, &kSimCamQRTimerKey);
+}
+
 void SimCamRefreshQR(AVCaptureOutput *output) {
     if (!output || !objc_getAssociatedObject(output, &kSimCamQREnabledKey)) return;
     SimCamStopQR(output);
@@ -69,9 +72,10 @@ void SimCamRefreshQR(AVCaptureOutput *output) {
     // Sample the last frame on a serial queue. Slow detection neither blocks
     // preview nor builds up a backlog of frames to decode.
     dispatch_queue_t queue = dispatch_queue_create("dev.servesim.simcam.qr", DISPATCH_QUEUE_SERIAL);
-    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-    objc_setAssociatedObject(output, &kSimCamQRTimerKey, timer, OBJC_ASSOCIATION_RETAIN);
-    __weak dispatch_source_t weakTimer = timer;
+    SimCamTimer *scan = [[SimCamTimer alloc] initWithQueue:queue];
+    dispatch_source_t timer = scan.source;
+    objc_setAssociatedObject(output, &kSimCamQRTimerKey, scan, OBJC_ASSOCIATION_RETAIN);
+    __weak SimCamTimer *weakScan = scan;
     __block CIDetector *detector;
     dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 5, NSEC_PER_MSEC * 20);
     dispatch_source_set_event_handler(timer, ^{
@@ -79,7 +83,8 @@ void SimCamRefreshQR(AVCaptureOutput *output) {
             AVCaptureMetadataOutput *out = weakOutput;
             AVCaptureConnection *conn = connection;
             dispatch_queue_t callbackQueue = out.metadataObjectsCallbackQueue;
-            if (!session.running || !conn.enabled || !callbackQueue || !out.metadataObjectsDelegate) return;
+            if (!CurrentQR(out, weakScan) || !session.running || !conn.enabled ||
+                !callbackQueue || !out.metadataObjectsDelegate) return;
             CVPixelBufferRef buffer = SimCamAcquireCachedPB();
             if (!buffer) return;
             CIImage *image = [CIImage imageWithCVPixelBuffer:buffer];
@@ -96,9 +101,9 @@ void SimCamRefreshQR(AVCaptureOutput *output) {
             }
             if (!codes.count) return;
             dispatch_async(callbackQueue, ^{
-                dispatch_source_t active = weakTimer;
-                if (!active || active != objc_getAssociatedObject(out, &kSimCamQRTimerKey) ||
-                    !session.running || !conn.enabled || callbackQueue != out.metadataObjectsCallbackQueue) return;
+                AVCaptureMetadataOutput *out = weakOutput;
+                if (!CurrentQR(out, weakScan) || !session.running || !conn.enabled ||
+                    callbackQueue != out.metadataObjectsCallbackQueue) return;
                 id<AVCaptureMetadataOutputObjectsDelegate> delegate = out.metadataObjectsDelegate;
                 if ([delegate respondsToSelector:@selector(captureOutput:didOutputMetadataObjects:fromConnection:)]) {
                     [delegate captureOutput:out didOutputMetadataObjects:codes fromConnection:conn];
@@ -111,17 +116,17 @@ void SimCamRefreshQR(AVCaptureOutput *output) {
 
 @implementation AVCaptureMetadataOutput (SimCamQR)
 - (NSArray *)simcam_availableMetadataObjectTypes {
-    if (!SimCamOutputAttachedToFakeSession(self)) return [self simcam_availableMetadataObjectTypes];
+    if (!SimCamOutputOwner(self)) return [self simcam_availableMetadataObjectTypes];
     return @[AVMetadataObjectTypeQRCode];
 }
 
 - (NSArray *)simcam_metadataObjectTypes {
-    if (!SimCamOutputAttachedToFakeSession(self)) return [self simcam_metadataObjectTypes];
+    if (!SimCamOutputOwner(self)) return [self simcam_metadataObjectTypes];
     return objc_getAssociatedObject(self, &kSimCamQREnabledKey) ? @[AVMetadataObjectTypeQRCode] : @[];
 }
 
 - (void)simcam_setMetadataObjectTypes:(NSArray *)types {
-    if (!SimCamOutputAttachedToFakeSession(self)) {
+    if (!SimCamOutputOwner(self)) {
         [self simcam_setMetadataObjectTypes:types];
         return;
     }

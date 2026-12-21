@@ -91,6 +91,7 @@
     "Sources/SimCameraInjector/include/SimCamShared.h",
     "Sources/SimCameraInjector/build.sh",
     "Sources/SimCameraHelper/main.m",
+    "Sources/SimCameraHelper/SimCamDemand.h",
     "Sources/SimCameraHelper/build.sh",
     "Sources/SimAXSettings/sim-ax-settings.m",
     "Sources/SimAXSettings/build.sh",

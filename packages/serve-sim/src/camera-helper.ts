@@ -17,6 +17,9 @@ export interface CameraHelperReply {
   source?: string;
   arg?: string;
   mirror?: string;
+  webcamRequested?: boolean;
+  webcamActive?: boolean;
+  webcamError?: string;
   error?: string;
 }
 

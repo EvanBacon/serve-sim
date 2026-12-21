@@ -42,6 +42,7 @@
 #include <stdatomic.h>
 #include <mach/mach_time.h>
 #include "../SimCameraInjector/include/SimCamShared.h"
+#include "SimCamDemand.h"
 
 #pragma mark - Globals (shm + writer)
 
@@ -74,10 +75,10 @@ static NSString *MirrorName(uint8_t code);
 // Publish a fully-prepared BGRA frame (gWidth x gHeight, packed at gWidth*4
 // bytes per row) into the next free ring surface. Writers MUST go through this
 // so latestIndex/frameSeq stay coherent for the dylib's tear-detection check.
-static void PublishFrame(const uint8_t *bgra) {
-    if (!gHeader || !gSurfaceTable || !bgra) return;
+static BOOL PublishFrame(const uint8_t *bgra) {
+    if (!gHeader || !gSurfaceTable || !bgra) return NO;
     uint32_t count = gSurfaceTable->surfaceCount;
-    if (count == 0) return;
+    if (count == 0) return NO;
 
     // Render into a surface the reader isn't holding and isn't the one it last
     // published, so an in-flight frame is never overwritten mid-read.
@@ -92,11 +93,11 @@ static void PublishFrame(const uint8_t *bgra) {
             break;
         }
     }
-    if (!found) return;
+    if (!found) return NO;
     IOSurfaceRef surface = gSurfaces[idx];
     // A source can still be inside PublishFrame while shutdown releases the
     // ring. Bail rather than locking a freed surface (SIGSEGV, exit code null).
-    if (!surface) return;
+    if (!surface) return NO;
     gWriteIndex = idx;
     IOSurfaceLock(surface, 0, NULL);
     uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddress(surface);
@@ -116,6 +117,7 @@ static void PublishFrame(const uint8_t *bgra) {
     atomic_thread_fence(memory_order_release);
     uint64_t next = atomic_fetch_add(&gFrameSeq, 1) + 1;
     atomic_store_explicit(&gHeader->frameSeq, next, memory_order_release);
+    return YES;
 }
 
 #pragma mark - Source pipeline (start / stop / switch)
@@ -138,7 +140,7 @@ static dispatch_source_t gPlaceholderTimer;
 static dispatch_semaphore_t gPlaceholderStopped;
 static AVCaptureSession *gWebcamSession;
 static dispatch_source_t gDemandTimer;
-static BOOL gWebcamRequested;
+static SimCamDemand gDemand;
 static NSString *gWebcamError;
 static NSString *gActiveArg = nil;          // selected camera name, image path
 
@@ -410,6 +412,11 @@ static BOOL StartWebcamSource(NSString *deviceArg, NSString **err) {
     if (![sess canAddOutput:out]) { if (err) *err = @"session canAddOutput=NO"; return NO; }
     [sess addOutput:out];
     [sess startRunning];
+    if (!sess.running) {
+        [sess stopRunning];
+        if (err) *err = @"webcam capture session failed to start";
+        return NO;
+    }
     gWebcamSession = sess;
     fprintf(stderr, "[serve-sim-camera] webcam → %s\n", device.localizedName.UTF8String);
     return YES;
@@ -422,21 +429,22 @@ static void StopWebcamSource(void) {
     }
 }
 
-static void PublishIdleFrame(void) {
+static BOOL PublishIdleFrame(void) {
     // Replace the last QR-bearing frame so a new scan cannot decode it while
     // the physical camera is warming up.
     uint8_t *blank = calloc((size_t)gWidth * gHeight, 4);
-    if (!blank) return;
-    PublishFrame(blank);
+    if (!blank) return NO;
+    BOOL published = PublishFrame(blank);
     free(blank);
+    return published;
 }
 
-// All source transitions run on gSourceQueue. A single heartbeat counter
-// serves multiple sessions/apps; one stopping cannot turn off another's feed.
-static void StartOnDemandSource(void) {
-    PublishIdleFrame();
-    __block uint32_t previous = atomic_load(&gHeader->demandSeq);
-    __block uint64_t lastSeen = 0;
+// All state transitions and status reads are serialized on gSourceQueue.
+static void StartOnDemandSource(NSString *arg) {
+    gDemand = (SimCamDemand){
+        .previous = atomic_load(&gHeader->demandSeq),
+        .idleFramePending = !PublishIdleFrame(),
+    };
     atomic_store(&gHeader->webcamOnDemand, 1);
     gDemandTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gSourceQueue);
     dispatch_source_set_timer(gDemandTimer, DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
@@ -444,24 +452,28 @@ static void StartOnDemandSource(void) {
         if (atomic_load(&gShuttingDown)) return;
         uint32_t current = atomic_load(&gHeader->demandSeq);
         uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        if (current != previous) {
-            previous = current;
-            lastSeen = now;
-        }
-        // Expire after missed heartbeats, including suspension or a crash.
-        BOOL requested = lastSeen && now - lastSeen < 600 * NSEC_PER_MSEC;
-        if (requested == gWebcamRequested) return;
-        gWebcamRequested = requested;
-        if (requested) {
-            NSString *error = nil;
-            if (!StartWebcamSource(gActiveArg, &error)) {
-                gWebcamError = error;
-                fprintf(stderr, "[serve-sim-camera] on-demand webcam: %s\n", error.UTF8String);
+        switch (SimCamPollDemand(&gDemand, current, now, gWebcamSession.running)) {
+            case SimCamDemandStart: {
+                StopWebcamSource();
+                NSString *error = nil;
+                if (StartWebcamSource(arg, &error)) {
+                    gWebcamError = nil;
+                    gDemand.idleFramePending = false;
+                } else {
+                    gWebcamError = error;
+                    fprintf(stderr, "[serve-sim-camera] on-demand webcam: %s\n", error.UTF8String);
+                }
+                break;
             }
-        } else {
-            StopWebcamSource();
-            gWebcamError = nil;
-            PublishIdleFrame();
+            case SimCamDemandStop:
+                StopWebcamSource();
+                gWebcamError = nil;
+                // fall through
+            case SimCamDemandPublishIdle:
+                gDemand.idleFramePending = !PublishIdleFrame();
+                break;
+            case SimCamDemandWait:
+                break;
         }
     });
     dispatch_resume(gDemandTimer);
@@ -472,7 +484,7 @@ static void CancelWebcamDemand(void) {
     atomic_store(&gHeader->webcamOnDemand, 0);
     dispatch_source_cancel(gDemandTimer);
     gDemandTimer = nil;
-    gWebcamRequested = NO;
+    gDemand = (SimCamDemand){0};
     gWebcamError = nil;
 }
 
@@ -722,7 +734,7 @@ static BOOL SwitchSource(SimCamSourceKind kind, NSString *arg, NSString **errOut
         gActiveArg = nil;
         switch (kind) {
             case SimCamSourcePlaceholder: StartPlaceholderSource(); ok = YES; break;
-            case SimCamSourceWebcamOnDemand: StartOnDemandSource(); ok = YES; break;
+            case SimCamSourceWebcamOnDemand: StartOnDemandSource(arg); ok = YES; break;
             case SimCamSourceWebcam:      ok = StartWebcamSource(arg, &err); break;
             case SimCamSourceImage:       ok = StartImageSource(arg, &err); break;
             case SimCamSourceVideo:       ok = StartVideoSource(arg, &err); break;
@@ -767,7 +779,7 @@ static NSData *EncodeReply(NSDictionary *dict) {
         if (!m[@"source"]) m[@"source"] = SourceName(gActiveSource);
         if (!m[@"arg"] && gActiveArg) m[@"arg"] = gActiveArg;
         if (gActiveSource == SimCamSourceWebcamOnDemand) {
-            m[@"webcamRequested"] = @(gWebcamRequested);
+            m[@"webcamRequested"] = @(gDemand.requested);
             m[@"webcamActive"] = @(gWebcamSession.running);
             if (gWebcamError) m[@"webcamError"] = gWebcamError;
         }
@@ -1075,21 +1087,19 @@ int main(int argc, const char *argv[]) {
         // teardown crashes, the name must not stay resolvable forever.
         if (gShmName) shm_unlink(gShmName);
         atomic_store(&gShuttingDown, true);
-        // Join capture on the source queue so an in-flight SwitchSource
-        // finishes before we drop the timer. stopRunning stays on this
-        // thread: AVCaptureSession drains onto the main queue, and calling
-        // it from gSourceQueue while this thread is blocked deadlocks.
-        if (gSourceQueue) {
-            dispatch_sync(gSourceQueue, ^{
-                CancelWebcamDemand();
-                StopPlaceholderSource();
-                StopVideoSourceWaiting(DISPATCH_TIME_FOREVER);
-            });
-        } else {
+        // An in-flight switch or demand expiry may already be in stopRunning,
+        // which can drain work onto main. Keep servicing it until the source
+        // queue has finished teardown, then release the ring.
+        dispatch_group_t stopped = dispatch_group_create();
+        dispatch_group_async(stopped, gSourceQueue, ^{
+            CancelWebcamDemand();
+            StopWebcamSource();
             StopPlaceholderSource();
             StopVideoSourceWaiting(DISPATCH_TIME_FOREVER);
+        });
+        while (dispatch_group_wait(stopped, DISPATCH_TIME_NOW) != 0) {
+            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
         }
-        StopWebcamSource();
         StopAcceptSource(socketPath);
         ReleaseSurfaces();
         fprintf(stderr, "[serve-sim-camera] stopped\n");

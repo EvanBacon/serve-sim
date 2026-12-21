@@ -474,28 +474,55 @@ BOOL SimCamFrameSourceIsShmAttached(void) {
     return gShmHeader != NULL;
 }
 
-// The session owns its heartbeat, not vice versa. Releasing a running session
-// drops the timer even if the app never calls stopRunning. Use the main queue
-// for UIApplication state; the frame pump itself can run with no active input.
+@implementation SimCamTimer
+- (instancetype)initWithQueue:(dispatch_queue_t)queue {
+    if ((self = [super init])) {
+        _source = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    }
+    return self;
+}
+- (void)dealloc {
+    dispatch_source_cancel(_source);
+}
+@end
+
+// UIKit state belongs on main, but a busy UI must not look like a crashed
+// app to the helper. The observers live for the lifetime of the injector.
+static atomic_bool gAppActive;
+static void ObserveCameraAppState(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
+                             queue:nil usingBlock:^(NSNotification *note) {
+            atomic_store(&gAppActive, true);
+        }];
+        [center addObserverForName:UIApplicationWillResignActiveNotification object:nil
+                             queue:nil usingBlock:^(NSNotification *note) {
+            atomic_store(&gAppActive, false);
+        }];
+        atomic_store(&gAppActive, UIApplication.sharedApplication.applicationState == UIApplicationStateActive);
+    });
+}
+
 void SimCamSetWebcamDemand(AVCaptureSession *session, BOOL active) {
     if (!gCanSignalDemand) return;
     static char timerKey;
-    dispatch_source_t timer = objc_getAssociatedObject(session, &timerKey);
     if (!active) {
-        if (timer) dispatch_source_cancel(timer);
         objc_setAssociatedObject(session, &timerKey, nil, OBJC_ASSOCIATION_RETAIN);
         return;
     }
-    if (timer) return;
-    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (objc_getAssociatedObject(session, &timerKey)) return;
+    SimCamTimer *heartbeat = [[SimCamTimer alloc] initWithQueue:
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
+    dispatch_source_t timer = heartbeat.source;
     dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC, 15 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(timer, ^{
-        if (atomic_load(&gShmHeader->webcamOnDemand) &&
-            UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+        if (atomic_load(&gShmHeader->webcamOnDemand) && atomic_load(&gAppActive)) {
             atomic_fetch_add(&gShmHeader->demandSeq, 1);
         }
     });
-    objc_setAssociatedObject(session, &timerKey, timer, OBJC_ASSOCIATION_RETAIN);
+    objc_setAssociatedObject(session, &timerKey, heartbeat, OBJC_ASSOCIATION_RETAIN);
     dispatch_resume(timer);
 }
 
@@ -598,6 +625,7 @@ void SimCamFrameSourceOpenShmIfRequested(void) {
 
     gShmHeader = hdr;
     gCanSignalDemand = writable && hdr->version >= 3;
+    if (gCanSignalDemand) dispatch_async(dispatch_get_main_queue(), ^{ ObserveCameraAppState(); });
     gSurfaceTable = table;
     kFrameWidth = hdr->width;
     kFrameHeight = hdr->height;

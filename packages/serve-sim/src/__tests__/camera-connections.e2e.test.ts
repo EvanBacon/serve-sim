@@ -1,10 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "child_process";
+import { randomUUID } from "crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { clangArchArgs, parseServeSimArch } from "../serve-sim-arch";
 import { simctlArguments } from "../simctl";
+import { CAMERA_STATE_DIR, readCameraStatus } from "../camera-helper";
+import { stopExistingHelper } from "../camera-helper-process";
 
 const BUNDLE_ID = "dev.servesim.camera-connection-test";
 const RESULT_FILE = "simcam-connection-result.json";
@@ -99,6 +102,8 @@ async function runTestApp(
   mode:
     | "graph"
     | "qr-metadata"
+    | "qr-automatic"
+    | "webcam-demand"
     | "teardown"
     | "automatic-recording"
     | "manual-recording"
@@ -115,6 +120,7 @@ async function runTestApp(
     | "foreign-connection-settings"
     | "unique-id-lookup"
     | "format-description",
+  demand?: { shm: string; poll: () => Promise<void> },
 ) {
   if (consecutiveStalls >= MAX_CONSECUTIVE_STALLS) {
     throw new Error(`not run: the previous ${consecutiveStalls} tests stalled (launch failed or no result); the simulator looks wedged`);
@@ -145,7 +151,8 @@ async function runTestApp(
         ...process.env,
         SIMCTL_CHILD_DYLD_INSERT_LIBRARIES: DYLIB,
         SIMCTL_CHILD_SIMCAM_CONNECTION_TEST_MODE: mode,
-        ...(mode === "qr-metadata" && { SIMCTL_CHILD_SIMCAM_IMAGE_PATH: join(buildDir!, "qr.png") }),
+        ...(mode.startsWith("qr-") && { SIMCTL_CHILD_SIMCAM_IMAGE_PATH: join(buildDir!, "qr.png") }),
+        ...(demand && { SIMCTL_CHILD_SIMCAM_SHM_NAME: demand.shm }),
       },
     });
   } catch (e) {
@@ -168,8 +175,9 @@ async function runTestApp(
   }
 
   const launchedAt = Date.now();
-  const deadline = launchedAt + RESULT_TIMEOUT_MS;
+  const deadline = launchedAt + (demand ? RESULT_TIMEOUT_MS + 8_000 : RESULT_TIMEOUT_MS);
   while (resultPath && !existsSync(resultPath) && Date.now() < deadline) {
+    await demand?.poll();
     await Bun.sleep(100);
   }
   // Per-phase times on every run, so CI logs show which phase eats the budget.
@@ -296,6 +304,61 @@ describeIfSimulator("synthetic camera connection graph", () => {
   test("decodes a QR frame through an explicit metadata connection (VisionCamera 5)", async () => {
     await runTestApp("qr-metadata");
   }, TEST_TIMEOUT_MS);
+
+  test("keeps QR selection across automatic input changes and rejects detached callbacks", async () => {
+    await runTestApp("qr-automatic");
+  }, TEST_TIMEOUT_MS);
+
+  test("on-demand CLI, retries, foreground heartbeat and release without stopRunning", async () => {
+    // Isolate the real helper from any existing camera session. Only stub the
+    // CLI's simctl calls; runTestApp launches the fixture on the real simulator.
+    const target = randomUUID().toUpperCase();
+    const missingCamera = `missing-${target}`;
+    const cli = join(PKG_DIR, "dist/serve-sim.js");
+    expect(existsSync(cli), "dist/serve-sim.js is required for the on-demand CLI check").toBe(true);
+    writeFileSync(join(buildDir!, "xcrun"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const camera = (...args: string[]) => JSON.parse(execFileSync("node", [
+      cli, "camera", ...args, "-d", target, "--quiet",
+    ], {
+      encoding: "utf8", timeout: 8_000,
+      env: { ...process.env, PATH: `${buildDir}:${process.env.PATH}`, SERVE_SIM_DEVICE_SET: "" },
+    }));
+    const log = join(CAMERA_STATE_DIR, `${target}.log`);
+    try {
+      const launch = camera(BUNDLE_ID, "--webcam-on-demand");
+      expect(launch).toMatchObject({ source: "webcam-on-demand", arg: null });
+      expect(camera("status")).toMatchObject({ webcamRequested: false, webcamActive: false });
+      expect(camera("switch", "placeholder")).not.toHaveProperty("webcamRequested");
+      expect(camera("switch", "webcam-on-demand", missingCamera)).toMatchObject({
+        source: "webcam-on-demand", arg: missingCamera, webcamRequested: false, webcamActive: false,
+      });
+      let firstDemand = 0;
+      let expired = false;
+      await runTestApp("webcam-demand", {
+        shm: launch.shm,
+        async poll() {
+          const status = await readCameraStatus(target);
+          if (status.webcamRequested) {
+            expect(expired).toBe(false);
+            expect(status.webcamActive).toBe(false);
+            expect(status.webcamError).toBe("no matching camera");
+            firstDemand ||= Date.now();
+          } else if (firstDemand && !expired) {
+            expect(Date.now() - firstDemand).toBeGreaterThan(1800);
+            expect(status).toMatchObject({ webcamRequested: false, webcamActive: false });
+            expect(status.webcamError).toBeUndefined();
+            expired = true;
+          }
+        },
+      });
+      expect(expired).toBe(true);
+      const attempts = readFileSync(log, "utf8").match(/on-demand webcam: no matching camera/g);
+      expect(attempts?.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      stopExistingHelper(target);
+      rmSync(log, { force: true });
+    }
+  }, TEST_TIMEOUT_MS + 20_000);
 
   test("deallocates automatic metadata and video outputs without crashing", async () => {
     await runTestApp("teardown");

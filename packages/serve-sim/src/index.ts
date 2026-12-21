@@ -2023,7 +2023,8 @@ async function camera(args: string[]) {
   let stopWebcam = false;
   let listWebcams = false;
   let forceBuild = false;
-  let quiet = false;
+  // Commander may consume this global option before passing through camera args.
+  let quiet = !!program.opts().quiet;
   let mirror: "auto" | "on" | "off" = "auto";
   const filtered: string[] = [];
   for (let i = 0; i < args.length; i++) {
