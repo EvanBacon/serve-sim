@@ -47,6 +47,8 @@ Additive millisecond keys on the same entries (no new kinds):
 
 ## Maintenance notes
 
+**Maintenance (2026-12-21):** No new open issues. #266 has open PR #270 (ax_space_mismatch warning). #265 has open PR #267 (15s timeout). #264 still needs triage (post-repair AX 0x0; blocked on live sim). #79 and #21 stale/blocked. Error-repro fields (`ax.panel`/`ax.space`/`ax.element_count` for #266/#264) and timing spans remain top priority. Design-only; no implementation. CI on #162 still green (lint + typecheck).
+
 **Maintenance (2026-12-20):** No new open issues. #266 has open PR #270 (ax_space_mismatch warning). #265 has open PR #267 (15s timeout). #264 still needs triage (post-repair AX 0x0; blocked on live sim). #79 and #21 stale/blocked. Error-repro fields (`ax.panel`/`ax.space`/`ax.element_count` for #266/#264) and timing spans remain top priority. Design-only; no implementation. CI on #162 still green (lint + typecheck).
 
 **Maintenance (2026-12-18):** No new open issues. #266 has open PR #270 (green CI: warns with `ax_space_mismatch` on unfolded Duo instead of silent ok; does not fix coords). #265 has PR #267 (unit/lint/typecheck green; sim-test Darwin e2e flaked with xcrun ETIMEDOUT — likely runner noise). #264 still open (post-repair AX 0x0; comment updated). Error-repro fields (`ax.panel`/`ax.space`/`ax.element_count` for #266/#264) and timing spans remain top priority. Design-only; no implementation. CI on #162 still green.
