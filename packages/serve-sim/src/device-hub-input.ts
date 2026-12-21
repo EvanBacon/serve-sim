@@ -10,6 +10,11 @@ const run = runWithTimeout(5000);
 const REPAIR_TIMEOUT_MS = 15_000;
 const key = "com.apple.coredevice.dtuhidd.active";
 
+const SETTLE_TIMEOUT_MS = 15_000;
+const SETTLE_POLL_MS = 500;
+const SETTLE_MAX_POLLS = Math.ceil(SETTLE_TIMEOUT_MS / SETTLE_POLL_MS);
+const ACCESSIBILITY_SETTLE_MS = 2_000;
+
 /** POSIX-quotes an argument for a copy-paste hint; simple ones stay bare. */
 function shellQuote(arg: string): string {
   return /^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`;
@@ -33,8 +38,31 @@ export async function readDeviceHubInputShadowed(udid: string, invoke: Run = run
   }
 }
 
-/** Explicit recovery only: restarting backboardd also terminates running apps. */
-export async function repairDeviceHubInput(udid: string, invoke: Run = runWithTimeout(REPAIR_TIMEOUT_MS)): Promise<boolean> {
+/** Extract the PID of a named service from `launchctl list` output, or null if not running. */
+export function servicePid(launchctlOutput: string, label: string): string | null {
+  for (const line of launchctlOutput.split("\n")) {
+    const parts = line.trim().split(/\s+/);
+    if (parts[2] === label && parts[0] && parts[0] !== "-") return parts[0];
+  }
+  return null;
+}
+
+type Sleep = (ms: number) => Promise<void>;
+const defaultSleep: Sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Explicit recovery only: restarting backboardd also terminates running apps.
+ *
+ * After the kickstart, waits for SpringBoard and AccessibilityUIServer to
+ * come back, then restarts AccessibilityUIServer so it reconnects to the
+ * new backboardd with clean XPC channels. Without this, accessibility
+ * queries return 0 elements in a 0x0 AX space until a full sim reboot (#264).
+ */
+export async function repairDeviceHubInput(
+  udid: string,
+  invoke: Run = runWithTimeout(REPAIR_TIMEOUT_MS),
+  sleep: Sleep = defaultSleep,
+): Promise<boolean> {
   const args = simctlArguments(["spawn", udid]);
   const kickstart = [...args, "launchctl", "kickstart", "-k", "system/com.apple.backboardd"];
   let changing = false;
@@ -44,7 +72,6 @@ export async function repairDeviceHubInput(udid: string, invoke: Run = runWithTi
     // Order is essential: the replacement backboardd must start with state zero.
     await invoke([...args, "notifyutil", "-s", key, "0"]);
     await invoke(kickstart);
-    return true;
   } catch (err) {
     // execFile's timeout kills the child and sets `killed`; the message carries no hint.
     if ((err as { killed?: unknown } | null)?.killed !== true) throw err;
@@ -54,4 +81,42 @@ export async function repairDeviceHubInput(udid: string, invoke: Run = runWithTi
       ? `${limit} mid-repair. Run repair-input again; if it reports input is not shadowed, finish with: xcrun ${kickstart.map(shellQuote).join(" ")}`
       : `${limit}; nothing was changed. Try again.`);
   }
+
+  const deadline = Date.now() + SETTLE_TIMEOUT_MS;
+  const expired = () => Date.now() >= deadline;
+  const list = () => invoke([...args, "launchctl", "list"]);
+  let polls = 0;
+
+  // Wait for SpringBoard to come back (implies backboardd is up).
+  while (!expired() && ++polls <= SETTLE_MAX_POLLS) {
+    try { if (servicePid(await list(), "com.apple.SpringBoard")) break; } catch {}
+    await sleep(SETTLE_POLL_MS);
+  }
+
+  // Wait for the auto-restarted AccessibilityUIServer.
+  let axPid: string | null = null;
+  while (!expired() && ++polls <= SETTLE_MAX_POLLS) {
+    try { axPid = servicePid(await list(), "com.apple.AccessibilityUIServer"); } catch {}
+    if (axPid) break;
+    await sleep(SETTLE_POLL_MS);
+  }
+
+  // Restart AccessibilityUIServer so it picks up the new backboardd's
+  // accessibility XPC channels instead of holding stale ones from the
+  // pre-kickstart backboardd.
+  if (axPid) {
+    try {
+      await invoke([...args, "launchctl", "kill", "SIGTERM", "system/com.apple.AccessibilityUIServer"]);
+    } catch { /* may already be gone */ }
+    while (!expired() && ++polls <= SETTLE_MAX_POLLS) {
+      try {
+        const newPid = servicePid(await list(), "com.apple.AccessibilityUIServer");
+        if (newPid && newPid !== axPid) break;
+      } catch {}
+      await sleep(SETTLE_POLL_MS);
+    }
+  }
+
+  await sleep(Math.min(ACCESSIBILITY_SETTLE_MS, Math.max(0, deadline - Date.now())));
+  return true;
 }
