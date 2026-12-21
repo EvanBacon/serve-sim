@@ -120,6 +120,27 @@ describe("AxAgent ax_space_mismatch warnings", () => {
     expect(result.warnings?.[0]?.reasons).toEqual(["elements_exceed_screen"]);
   });
 
+  test("config change invalidates cached warning even when frame counter is unchanged", async () => {
+    let config: AxSpaceConfig | null = { width: 2007, height: 2853, orientation: "landscape_left" };
+    let reads = 0;
+    const deps: AxAgentDeps = {
+      collect: async () => { reads++; return structuredClone(INNER_HOME); },
+      contentFrames: async () => 42,
+      tap: async () => {},
+      screenConfig: () => config,
+      now: () => 0,
+      sleep: async () => {},
+    };
+    const agent = new AxAgent(deps);
+    const snap = await agent.snapshot();
+    expect("warnings" in snap).toBe(false);
+    const readsBefore = reads;
+    config = { width: 2007, height: 2853, orientation: "landscape_left", hingeDegrees: 180 };
+    const result = await agent.act({ ref: snap.nodes[0]!.ref });
+    expect(reads).toBe(readsBefore);
+    expect(result.warnings?.[0]?.code).toBe("ax_space_mismatch");
+  });
+
   test("no warnings field when the spaces agree or no config is wired", async () => {
     for (const config of [() => CLOSED, () => null]) {
       const { agent } = agentOn([COVER_HOME], config);

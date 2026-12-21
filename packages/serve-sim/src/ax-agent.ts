@@ -128,6 +128,8 @@ export class AxAgent {
   private stateFrames: number | null = null;
   /** AX space warning for the tree `state` was built from. */
   private stateWarning: AxSpaceMismatchWarning | null = null;
+  private stateConfigKey: string | null = null;
+  private stateLastSnapshot: Pick<AxSnapshot, "screen" | "elements"> | null = null;
   private all = false;
   private queue: Promise<unknown> = Promise.resolve();
   private pending = 0;
@@ -172,6 +174,15 @@ export class AxAgent {
     return detectAxSpaceMismatch(snapshot, config);
   }
 
+  private configKey(): string | null {
+    try {
+      const c = this.deps.screenConfig?.() ?? null;
+      return c ? `${c.width},${c.height},${c.orientation ?? ""},${c.hingeDegrees ?? ""}` : null;
+    } catch {
+      return null;
+    }
+  }
+
   private frames(): Promise<number | null> {
     return this.deps.contentFrames().catch(() => null);
   }
@@ -207,6 +218,8 @@ export class AxAgent {
       this.baseline = this.state;
       this.stateFrames = frames;
       this.stateWarning = this.spaceWarning(snapshot);
+      this.stateConfigKey = this.configKey();
+      this.stateLastSnapshot = snapshot;
       const result: AgentSnapshotResult = agentSnapshot(this.state, { all: this.all });
       if (this.stateWarning) result.warnings = [this.stateWarning];
       return result;
@@ -241,11 +254,20 @@ export class AxAgent {
       let warning: AxSpaceMismatchWarning | null;
       if (live && this.state) {
         before = this.state;
-        warning = this.stateWarning;
+        const ck = this.configKey();
+        if (ck !== this.stateConfigKey && this.stateLastSnapshot) {
+          warning = this.spaceWarning(this.stateLastSnapshot);
+          this.stateWarning = warning;
+          this.stateConfigKey = ck;
+        } else {
+          warning = this.stateWarning;
+        }
       } else {
         const snapshot = await this.fresh();
         before = assignRefs(this.state, snapshot, { all: this.all });
         warning = this.spaceWarning(snapshot);
+        this.stateLastSnapshot = snapshot;
+        this.stateConfigKey = this.configKey();
       }
       const warnings = warning ? { warnings: [warning] } : {};
       const entry = before.entries.get(lookup.entry.ref);
@@ -281,6 +303,10 @@ export class AxAgent {
       this.state = after;
       this.stateFrames = latest ? (settled.lastFrames ?? null) : null;
       this.stateWarning = latest ? this.spaceWarning(latest) : warning;
+      if (latest) {
+        this.stateLastSnapshot = latest;
+        this.stateConfigKey = this.configKey();
+      }
       const diff = latest ? diffSnapshots(this.baseline, after, { all: this.all }) : null;
       if (latest) this.baseline = after;
       return { ok: true, action, ref: entry.ref, target, settle: report(settled), diff, ...warnings };
@@ -301,6 +327,8 @@ export class AxAgent {
       const diff = diffSnapshots(this.baseline, after, { all: this.all });
       this.state = after;
       this.stateWarning = this.spaceWarning(latest);
+      this.stateLastSnapshot = latest;
+      this.stateConfigKey = this.configKey();
       this.baseline = after;
       this.stateFrames = settled.lastFrames ?? null;
       return { settle: report(settled), diff };
