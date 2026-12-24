@@ -112,6 +112,11 @@ Use [verification.md](verification.md) for historical validation; its earlier
   fold as a flat rectangle. Inspection clicks do not become guest screen taps.
   Highlights show a crosshair cursor and an inspect-only hint, and a clicked
   highlight is selected in the AX Tree, so the mode is obvious (#79).
+- [ ] Unfolded, `ax --refs` and `tap @eN` carry an `ax_space_mismatch` warning
+  whenever the AX screen differs from the inner panel (669×951 pt) or the
+  elements reach past it (home screen, landscape Settings). Closed, there is no
+  warning. Ref taps aren't remapped yet (#266), so an unfolded `ok: true` is
+  unverified.
 
 ## Connection and screenshots
 
@@ -153,6 +158,7 @@ Relevant automated suites in `packages/serve-sim/src/__tests__`:
 | One-mode preview and pose toolbar | `duo-preview.test.ts`, `device-hinge-controls.test.tsx`, `duo-pose-buttons.test.tsx` |
 | Physical anchors, rotation, pose identity | `duo-controls-position.test.ts` |
 | Bent-screen touch mapping | `duo-projection.test.ts`, `duo-ax-frame.test.ts`, `duo-home-gesture.test.ts` |
+| Agent AX space mismatch warning (#266) | `ax-space-check.test.ts` |
 | AX inspect mode (cursor, hint, tree selection) | `ax-inspect-mode.test.tsx` (unit only; confirm the cursor on a device) |
 | Static-frame redraw, rotation, one-shot ≤1500 settle sharpen, lifecycle | `device-session-lifecycle.test.ts`, `duo-preview-stream.test.ts` |
 | Panel selection and screenshots | `device-displays.test.ts`, `screenshot-toast.test.tsx` |

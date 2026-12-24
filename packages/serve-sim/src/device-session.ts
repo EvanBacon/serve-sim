@@ -985,6 +985,7 @@ export class DeviceSession {
       collect: () => collectAxSnapshot(this.udid, this.dependencies?.axDescribe ?? ((udid) => axDescribeAsync(udid, "agent"))),
       contentFrames: () => this.contentFrameCount(),
       tap: (point, holdMs) => this.injectTap(point, holdMs),
+      screenConfig: () => this.screenConfig(),
     });
     return serveAxAgent(this.axAgent, req, res, endpoint);
   }
