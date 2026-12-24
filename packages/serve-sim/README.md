@@ -38,6 +38,12 @@ Requires macOS with Xcode command line tools (`xcrun simctl`) and a [maintained 
 
 > **Xcode 27 keyboard input:** Device Hub must be running with the target simulator window visible and frontmost. macOS may also require the app that launched `serve-sim` (for example Terminal) to be enabled in **System Settings → Privacy & Security → Accessibility**. Xcode 26 and older keep using the legacy simulator HID path. Set `SERVE_SIM_DISABLE_DEVICE_HUB_KEYBOARD=1` to opt out of the Xcode 27 bridge.
 
+### Direct simulator input on Xcode 27
+
+`SERVE_SIM_DTUHID=1 serve-sim` opts in to direct keyboard and touch input for single-screen iOS simulators. With this mode enabled, switching devices in the preview also switches the input target. Device Hub can stay in the background or show a different device. Hardware buttons continue to use the existing route.
+
+The guest digitizer uses private Xcode interfaces. This mode is opt-in and has been exercised on Xcode 27.2 with iOS 27.2. If the guest digitizer cannot answer the initial compatibility probe, the simulator session uses the existing input path. An interruption after direct input starts reconnects on later input. Retry the gesture or key after a disconnect.
+
 ## iPhone Duo
 
 With Xcode 27.1 and the iOS 27.1 runtime, the preview exposes **Closed**,
