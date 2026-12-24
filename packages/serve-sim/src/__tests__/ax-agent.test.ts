@@ -329,6 +329,38 @@ describe("AxAgent serialization", () => {
   });
 });
 
+describe("ax_space_mismatch after a failed act", () => {
+  test("a throwing act after a config change does not leave a stale warning for the next act", async () => {
+    // @e2 (General) vanishes from the second read so the failed act hits stale_ref.
+    const GONE: AxSnapshot = { screen: SCREEN, elements: [el("Settings", 50, { type: "Heading", role: "heading" })], errors: [] };
+    let frame = 1;
+    const device = fakeDevice([HOME, GONE], { frames: () => frame });
+    const agent = new AxAgent(device.deps);
+
+    // Start with no screenConfig — no warning, configKey is null.
+    await agent.snapshot(); // stateFrames = 1
+
+    // Switch to an unfolded Duo config whose AX screen (400x800) does not match
+    // the inner panel's points (669x951) → triggers screen_vs_panel.
+    device.deps.screenConfig = () => ({ width: 2007, height: 2853, hingeDegrees: 180 });
+    frame = 2; // force else branch on the next act
+
+    // act enters the else branch, reads GONE, finds @e2 missing → stale_ref.
+    // Before the fix, stateConfigKey was committed here but stateWarning was not.
+    await expectAgentError(agent.act({ ref: "@e2" }), 409, "stale_ref");
+
+    // Restore frame counter so the next act takes the live path.
+    frame = 1;
+
+    // The live-path act must detect the config change and report the warning,
+    // not silently return the stale null from before the Duo config was added.
+    const result = await agent.act({ ref: "@e1" });
+    expect(result.ok).toBe(true);
+    expect(result.warnings).toBeDefined();
+    expect(result.warnings![0]!.code).toBe("ax_space_mismatch");
+  });
+});
+
 describe("stale-ref messages", () => {
   test("a ref retired at snapshot time and one that vanished right before the tap read the same", async () => {
     const { deps, reads } = fakeDevice([HOME, GENERAL]);
