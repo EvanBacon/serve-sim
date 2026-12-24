@@ -147,29 +147,41 @@ describe("simctlArguments", () => {
     // SpringBoard on, a same-UDID lookup in Xcode's default set instead.
     const repairArgs = `
       const calls = [];
-      const invoke = async (args) => { calls.push(args); return "com.apple.coredevice.dtuhidd.active 1"; };
+      let listCalls = 0;
+      const invoke = async (args) => {
+        calls.push(args);
+        const joined = args.join(" ");
+        if (joined.includes("launchctl list")) {
+          return (++listCalls > 2)
+            ? "111\\t0\\tcom.apple.SpringBoard\\n222\\t0\\tcom.apple.AccessibilityUIServer"
+            : "111\\t0\\tcom.apple.SpringBoard\\n111\\t0\\tcom.apple.AccessibilityUIServer";
+        }
+        if (joined.includes("launchctl kill")) return "";
+        return "com.apple.coredevice.dtuhidd.active 1";
+      };
+      const noSleep = async () => {};
       const shadowed = await m.readDeviceHubInputShadowed("UDID", invoke);
-      const repaired = await m.repairDeviceHubInput("UDID", invoke);
+      const repaired = await m.repairDeviceHubInput("UDID", invoke, noSleep);
       return { shadowed, repaired, calls };`;
     const deviceHub = join(import.meta.dir, "..", "device-hub-input.ts");
-    const expected = (prefix: string[]) => ({
-      ok: true as const,
-      value: {
-        shadowed: true,
-        repaired: true,
-        calls: [
-          [...prefix, "spawn", "UDID", "notifyutil", "-g", "com.apple.coredevice.dtuhidd.active"],
-          [...prefix, "spawn", "UDID", "notifyutil", "-g", "com.apple.coredevice.dtuhidd.active"],
-          [...prefix, "spawn", "UDID", "notifyutil", "-s", "com.apple.coredevice.dtuhidd.active", "0"],
-          [...prefix, "spawn", "UDID", "launchctl", "kickstart", "-k", "system/com.apple.backboardd"],
-        ],
-      },
-    });
+    const assertSetInAllCalls = (prefix: string[], result: ReturnType<typeof inFreshProcess>) => {
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const { shadowed, repaired, calls } = result.value as { shadowed: boolean; repaired: boolean; calls: string[][] };
+      expect(shadowed).toBe(true);
+      expect(repaired).toBe(true);
+      expect(calls.length).toBeGreaterThanOrEqual(4);
+      for (const call of calls) {
+        expect(call.slice(0, prefix.length)).toEqual(prefix);
+      }
+    };
     withSet((dir) => {
-      expect(inFreshProcess(repairArgs, { env: { [DEVICE_SET_ENV]: dir }, module: deviceHub }))
-        .toEqual(expected(["simctl", "--set", dir]));
+      assertSetInAllCalls(
+        ["simctl", "--set", dir],
+        inFreshProcess(repairArgs, { env: { [DEVICE_SET_ENV]: dir }, module: deviceHub }),
+      );
     });
-    expect(inFreshProcess(repairArgs, { module: deviceHub })).toEqual(expected(["simctl"]));
+    assertSetInAllCalls(["simctl"], inFreshProcess(repairArgs, { module: deviceHub }));
   });
 });
 

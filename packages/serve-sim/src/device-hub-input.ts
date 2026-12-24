@@ -108,7 +108,12 @@ export async function repairDeviceHubInput(
     try {
       await invoke([...args, "launchctl", "kill", "SIGTERM", "system/com.apple.AccessibilityUIServer"]);
     } catch { /* may already be gone */ }
-    while (!expired() && ++polls <= SETTLE_MAX_POLLS) {
+    // Fresh budget: pre-kill loops may have exhausted the shared deadline
+    // and polls counter, but we must wait for the replacement PID regardless.
+    const postKillDeadline = Date.now() + SETTLE_TIMEOUT_MS;
+    const postKillExpired = () => Date.now() >= postKillDeadline;
+    let postKillPolls = 0;
+    while (!postKillExpired() && ++postKillPolls <= SETTLE_MAX_POLLS) {
       try {
         const newPid = servicePid(await list(), "com.apple.AccessibilityUIServer");
         if (newPid && newPid !== axPid) break;
@@ -117,6 +122,6 @@ export async function repairDeviceHubInput(
     }
   }
 
-  await sleep(Math.min(ACCESSIBILITY_SETTLE_MS, Math.max(0, deadline - Date.now())));
+  await sleep(ACCESSIBILITY_SETTLE_MS);
   return true;
 }

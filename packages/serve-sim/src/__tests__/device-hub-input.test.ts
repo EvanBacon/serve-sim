@@ -174,6 +174,38 @@ test("repair still returns true when services are slow to come up", async () => 
   expect(listCalls).toBeGreaterThan(4);
 });
 
+test("post-SIGTERM polling gets fresh budget when pre-kill loops exhaust the shared poll counter", async () => {
+  const calls: string[][] = [];
+  let listCalls = 0;
+  const sleepMs: number[] = [];
+  const invoke = async (args: string[]): Promise<string> => {
+    calls.push(args);
+    const joined = args.join(" ");
+    if (joined.includes("notifyutil -g")) return "com.apple.coredevice.dtuhidd.active 1";
+    if (joined.includes("notifyutil -s") || joined.includes("kickstart")) return "";
+    if (joined.includes("launchctl list")) {
+      listCalls++;
+      const sb = "111\t0\tcom.apple.SpringBoard";
+      // AX appears very late, nearly exhausting the shared polls budget.
+      if (listCalls < 29) return `${sb}\n-\t-9\tcom.apple.AccessibilityUIServer`;
+      // Old AX PID appears at poll 29 of 30.
+      if (listCalls < 33) return `${sb}\n111\t0\tcom.apple.AccessibilityUIServer`;
+      // Replacement PID after several post-kill polls.
+      return `${sb}\n222\t0\tcom.apple.AccessibilityUIServer`;
+    }
+    if (joined.includes("launchctl kill")) return "";
+    return "";
+  };
+
+  expect(await repairDeviceHubInput("DEVICE", invoke, async (ms) => { sleepMs.push(ms); })).toBe(true);
+
+  expect(calls.some((c) => c.join(" ").includes("launchctl kill SIGTERM system/com.apple.AccessibilityUIServer"))).toBe(true);
+  // Replacement-PID polling continued past the original shared budget.
+  expect(listCalls).toBeGreaterThanOrEqual(33);
+  // Full 2-second settle was applied, not clipped to zero.
+  expect(sleepMs[sleepMs.length - 1]).toBe(2000);
+});
+
 test("repair proceeds even when AccessibilityUIServer never appears", async () => {
   const invoke = async (args: string[]): Promise<string> => {
     const joined = args.join(" ");
