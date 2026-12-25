@@ -27,6 +27,7 @@ static size_t kFrameHeight = 720;
 static const double kFrameRate = 30.0;
 
 static SimCamShmHeader *gShmHeader = NULL;
+static BOOL gCanSignalDemand = NO;
 static SimCamSurfaceTable *gSurfaceTable = NULL;
 static IOSurfaceRef gSurfaces[SIMCAM_SURFACE_RING];  // resolved from global IDs
 static uint64_t gLastSeenSeq = 0;
@@ -60,7 +61,7 @@ static void SimCamCacheFrame(CVPixelBufferRef pb) {
     if (oldCG) CGImageRelease(oldCG);
 }
 
-static CVPixelBufferRef SimCamAcquireCachedPB(void) CF_RETURNS_RETAINED {
+CVPixelBufferRef SimCamAcquireCachedPB(void) CF_RETURNS_RETAINED {
     NSLock *lock = SimCamFrameCacheLock();
     [lock lock];
     CVPixelBufferRef pb = gLastFramePB;
@@ -473,6 +474,58 @@ BOOL SimCamFrameSourceIsShmAttached(void) {
     return gShmHeader != NULL;
 }
 
+@implementation SimCamTimer
+- (instancetype)initWithQueue:(dispatch_queue_t)queue {
+    if ((self = [super init])) {
+        _source = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    }
+    return self;
+}
+- (void)dealloc {
+    dispatch_source_cancel(_source);
+}
+@end
+
+// UIKit state belongs on main, but a busy UI must not look like a crashed
+// app to the helper. The observers live for the lifetime of the injector.
+static atomic_bool gAppActive;
+static void ObserveCameraAppState(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
+                             queue:nil usingBlock:^(NSNotification *note) {
+            atomic_store(&gAppActive, true);
+        }];
+        [center addObserverForName:UIApplicationWillResignActiveNotification object:nil
+                             queue:nil usingBlock:^(NSNotification *note) {
+            atomic_store(&gAppActive, false);
+        }];
+        atomic_store(&gAppActive, UIApplication.sharedApplication.applicationState == UIApplicationStateActive);
+    });
+}
+
+void SimCamSetWebcamDemand(AVCaptureSession *session, BOOL active) {
+    if (!gCanSignalDemand) return;
+    static char timerKey;
+    if (!active) {
+        objc_setAssociatedObject(session, &timerKey, nil, OBJC_ASSOCIATION_RETAIN);
+        return;
+    }
+    if (objc_getAssociatedObject(session, &timerKey)) return;
+    SimCamTimer *heartbeat = [[SimCamTimer alloc] initWithQueue:
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
+    dispatch_source_t timer = heartbeat.source;
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC, 15 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        if (atomic_load(&gShmHeader->webcamOnDemand) && atomic_load(&gAppActive)) {
+            atomic_fetch_add(&gShmHeader->demandSeq, 1);
+        }
+    });
+    objc_setAssociatedObject(session, &timerKey, heartbeat, OBJC_ASSOCIATION_RETAIN);
+    dispatch_resume(timer);
+}
+
 void SimCamFrameSourceLoadImage(void) {
     const char *envPath = getenv("SIMCAM_IMAGE_PATH");
     NSString *path = envPath ? [NSString stringWithUTF8String:envPath] : nil;
@@ -513,7 +566,9 @@ void SimCamFrameSourceLoadImage(void) {
 void SimCamFrameSourceOpenShmIfRequested(void) {
     const char *shmName = getenv("SIMCAM_SHM_NAME");
     if (!shmName || !*shmName) return;
-    int fd = shm_open(shmName, O_RDONLY, 0);
+    int fd = shm_open(shmName, O_RDWR, 0);
+    BOOL writable = fd >= 0;
+    if (!writable) fd = shm_open(shmName, O_RDONLY, 0);
     if (fd < 0) {
         simcam_log(@"shm_open(%s) failed: %s", shmName, strerror(errno));
         return;
@@ -525,7 +580,7 @@ void SimCamFrameSourceOpenShmIfRequested(void) {
         close(fd);
         return;
     }
-    void *map = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+    void *map = mmap(NULL, size, writable ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (map == MAP_FAILED) {
         simcam_log(@"shm mmap failed: %s", strerror(errno));
@@ -569,6 +624,8 @@ void SimCamFrameSourceOpenShmIfRequested(void) {
     }
 
     gShmHeader = hdr;
+    gCanSignalDemand = writable && hdr->version >= 3;
+    if (gCanSignalDemand) dispatch_async(dispatch_get_main_queue(), ^{ ObserveCameraAppState(); });
     gSurfaceTable = table;
     kFrameWidth = hdr->width;
     kFrameHeight = hdr->height;
