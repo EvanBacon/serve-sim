@@ -332,3 +332,46 @@ details.lem-section > summary:hover .lem-chevron {
 @media (prefers-reduced-motion: reduce) {
   [data-sim-resize-handle] > svg { transition: none; }
 }
+
+/* Panels fill a phone's width. Same breakpoint as PHONE_QUERY. */
+@media (max-width: 600px) {
+  body {
+    --panel-min-width: 100vw;
+  }
+}
+
+/* Touch screens: the page is an app surface, not a document. Zoom, pull to
+   refresh, rubber-banding, selection and callouts would steal the simulator's
+   gestures. See utils/browser-gesture-guard.ts for what CSS can't stop. */
+@media (pointer: coarse) {
+  html,
+  body {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    overscroll-behavior: none;
+    touch-action: pan-x pan-y;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-text-size-adjust: 100%;
+  }
+  input,
+  textarea,
+  [contenteditable] {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+  .overflow-y-auto {
+    overscroll-behavior: contain;
+  }
+  [data-simulator-toolbar] button:not([data-simulator-toolbar-title]) {
+    min-width: 44px;
+    min-height: 40px;
+  }
+  /* Tooltips need hover; after a tap they would just linger. */
+  [data-simulator-toolbar] [role="tooltip"] {
+    display: none;
+  }
+}
