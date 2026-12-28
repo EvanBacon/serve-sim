@@ -23,6 +23,7 @@ import { existsSync, mkdirSync, readdirSync, writeFileSync, rmSync, readFileSync
 import { spawnSync } from "child_process";
 import tailwindPlugin from "bun-plugin-tailwind";
 import { parseServeSimArch } from "./src/serve-sim-arch";
+import { VIEWPORT_META } from "./src/client/utils/browser-gesture-guard";
 import { themeBootScript } from "./src/client/utils/theme";
 
 const root = import.meta.dir;
@@ -98,7 +99,7 @@ console.log(`favicon           ${kb(faviconBytes.length)}`);
 const html = `<!doctype html>
 <html><head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="${VIEWPORT_META}">
 <script>${themeBootScript()}</script>
 <title>Simulator Preview</title>
 ${faviconTag}

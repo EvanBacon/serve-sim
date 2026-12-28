@@ -53,6 +53,7 @@ import {
 import { collectAxSnapshot } from "./ax";
 import { AxAgent, AxAgentError } from "./ax-agent";
 import { serveAxAgent, type AxAgentEndpoint } from "./ax-agent-http";
+import { TouchPacer } from "./touch-pacer";
 import { cliInputOrientation, displayTouchToRaw } from "./touch-remap";
 import {
   RECORDING_INDEX_CONTENT_TYPE,
@@ -139,6 +140,8 @@ const WS_MSG_CONFIG = 0x82;
 // input frames whose JSON carries a numeric `ack` id (the CLI's
 // tap/button/gesture/type), so the browser viewer's protocol is unchanged (#136).
 const WS_MSG_INPUT_ACK = 0x84;
+/** Viewer liveness probe, echoed back as is (client/utils/input-socket.ts). */
+const WS_MSG_PING = 0x10;
 const ACKABLE_INPUT_TAGS = new Set([0x03, 0x04, 0x05, 0x06, 0x0a, 0x0b]);
 
 type ShadowedInputResult = { ok: false; error: string };
@@ -167,6 +170,31 @@ function inputAckId(frame: Buffer): number | undefined {
 function withoutAck<T extends { ack?: unknown }>(message: T): Omit<T, "ack"> {
   const { ack: _ack, ...rest } = message;
   return rest;
+}
+
+interface ViewerTouch {
+  type: string;
+  t: number;
+  /** The frame without the browser-only `t`. */
+  frame: Buffer;
+  /** The same contact, lifted. */
+  endFrame: Buffer;
+}
+
+/**
+ * A touch or multi-touch frame from the browser viewer, recognized by its `t`
+ * timestamp. CLI frames carry none and keep their own timing.
+ */
+function parseViewerTouch(frame: Buffer): ViewerTouch | undefined {
+  if ((frame[0] !== 0x03 && frame[0] !== 0x05) || !frame.includes('"t"', 1)) return undefined;
+  try {
+    const { t, ...touch } = JSON.parse(frame.subarray(1).toString("utf8")) as { t?: unknown; type?: unknown; ack?: unknown };
+    if (typeof t !== "number" || !Number.isFinite(t) || typeof touch.type !== "string") return undefined;
+    const encode = (body: object) => Buffer.concat([frame.subarray(0, 1), Buffer.from(JSON.stringify(body))]);
+    return { type: touch.type, t, frame: encode(touch), endFrame: encode({ ...withoutAck(touch), type: "end" }) };
+  } catch {
+    return undefined;
+  }
 }
 
 const MJPEG_TRAILER = Buffer.from("\r\n", "ascii");
@@ -480,6 +508,8 @@ export class DeviceSession {
   private latestJpegBuffer: Buffer | null = null;
   private latestJpegLength = 0;
   private readonly hidSockets = new Set<HidSocket>();
+  /** The finger a browser viewer has down, and how to lift it. */
+  private heldViewerTouch?: { ws: HidSocket; endFrame: Buffer };
   private readonly duo: DuoPreview;
   private duoMonitor?: Pick<DuoStateMonitor, "close" | "refreshOrientation">;
   private followedCover?: boolean;
@@ -1537,42 +1567,73 @@ export class DeviceSession {
     const projection = this.duo.projectionFrame();
     if (projection) ws.send(projection);
     if (cfg) ws.send(cfg); // seed dimensions/orientation, replacing the old poll
+    const pacer = new TouchPacer();
     ws.on("message", (data: Buffer) => {
       const frame = Buffer.isBuffer(data) ? data : Buffer.from(data);
-      if (frame[0] === 0x0e) {
-        this.poseQueue = this.poseQueue.then(async () => {
-          if (this.isStopped()) return;
-          let ok = false;
-          try { ok = await this.handleHidMessage(frame) === true; }
-          catch (error) { console.error("[hid] Pose failed:", error); }
-          if (this.hidSockets.has(ws)) {
-            ws.send(Buffer.concat([Buffer.from([0x0e]), Buffer.from(JSON.stringify({ ok }))]));
-          }
-        }).catch((error) => { console.error("[hid] Pose reply failed:", error); });
-      } else {
-        const ack = inputAckId(frame);
-        const handled = this.handleHidMessage(frame);
-        if (ack === undefined) {
-          void handled.catch((error) => { console.error("[hid] Input failed:", error); });
-        } else {
-          void handled
-            .then((result) => {
-              if (isShadowedInputResult(result)) return { ok: false as const, error: result.error };
-              return { ok: result === true };
-            }, (error) => {
-              console.error("[hid] Input failed:", error);
-              return { ok: false as const };
-            })
-            .then((body) => {
-              if (this.hidSockets.has(ws)) {
-                ws.send(Buffer.concat([Buffer.from([WS_MSG_INPUT_ACK]), Buffer.from(JSON.stringify({ ack, ...body }))]));
-              }
-            });
-        }
+      if (frame[0] === WS_MSG_PING) {
+        ws.send(frame);
+        return;
       }
+      const touch = parseViewerTouch(frame);
+      if (!touch) {
+        pacer.push(() => this.receiveHidFrame(ws, frame));
+        return;
+      }
+      pacer.push(() => {
+        // A finger still down here lost its lift to a dropped connection.
+        if (touch.type === "begin") this.liftHeldViewerTouch();
+        this.heldViewerTouch = touch.type === "end" ? undefined : { ws, endFrame: touch.endFrame };
+        this.receiveHidFrame(ws, touch.frame);
+      }, touch);
     });
-    ws.on("close", () => this.hidSockets.delete(ws));
-    ws.on("error", () => this.hidSockets.delete(ws));
+    const onGone = () => {
+      this.hidSockets.delete(ws);
+      pacer.clear();
+      if (this.heldViewerTouch?.ws === ws) this.liftHeldViewerTouch();
+    };
+    ws.on("close", onGone);
+    ws.on("error", onGone);
+  }
+
+  /** Lift a finger whose viewer vanished mid-touch; iOS ignores taps until then. */
+  private liftHeldViewerTouch(): void {
+    const held = this.heldViewerTouch;
+    this.heldViewerTouch = undefined;
+    if (held && !this.isStopped()) this.receiveHidFrame(held.ws, held.endFrame);
+  }
+
+  private receiveHidFrame(ws: HidSocket, frame: Buffer): void {
+    if (frame[0] === 0x0e) {
+      this.poseQueue = this.poseQueue.then(async () => {
+        if (this.isStopped()) return;
+        let ok = false;
+        try { ok = await this.handleHidMessage(frame) === true; }
+        catch (error) { console.error("[hid] Pose failed:", error); }
+        if (this.hidSockets.has(ws)) {
+          ws.send(Buffer.concat([Buffer.from([0x0e]), Buffer.from(JSON.stringify({ ok }))]));
+        }
+      }).catch((error) => { console.error("[hid] Pose reply failed:", error); });
+      return;
+    }
+    const ack = inputAckId(frame);
+    const handled = this.handleHidMessage(frame);
+    if (ack === undefined) {
+      void handled.catch((error) => { console.error("[hid] Input failed:", error); });
+      return;
+    }
+    void handled
+      .then((result) => {
+        if (isShadowedInputResult(result)) return { ok: false as const, error: result.error };
+        return { ok: result === true };
+      }, (error) => {
+        console.error("[hid] Input failed:", error);
+        return { ok: false as const };
+      })
+      .then((body) => {
+        if (this.hidSockets.has(ws)) {
+          ws.send(Buffer.concat([Buffer.from([WS_MSG_INPUT_ACK]), Buffer.from(JSON.stringify({ ack, ...body }))]));
+        }
+      });
   }
 
   private async handleHidMessage(data: Buffer): Promise<boolean | void | ShadowedInputResult> {

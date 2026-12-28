@@ -29,6 +29,7 @@ import {
   type ServeSimState,
 } from "./src/middleware";
 import { servePreview } from "./src/runtime";
+import { VIEWPORT_META } from "./src/client/utils/browser-gesture-guard";
 import { themeBootScript } from "./src/client/utils/theme";
 
 const PORT = Number(process.env.PORT) || 3200;
@@ -221,7 +222,7 @@ async function buildHtml(selectedDevice?: string | null): Promise<string> {
   return `<!doctype html>
 <html><head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="${VIEWPORT_META}">
 <script>${themeBootScript()}</script>
 <title>serve-sim dev</title>
 <style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}</style>
