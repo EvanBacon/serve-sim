@@ -4,6 +4,9 @@ import { isModifierUsage } from "./keyboard-modifiers";
 import { DuoRenderer, DuoRendererError, logDuoRendererFailure } from "./duo-renderer";
 import { DuoPreview, type DuoRendererEvent } from "./duo-preview";
 import { redactHome } from "./diagnostics-redact";
+import { maxBitrateFromEnv } from "./max-bitrate";
+import { ByteRatePacer } from "./mjpeg-pacer";
+import { isTrustedLoopback } from "./request-trust";
 /**
  * In-process device session — the replacement for the spawned serve-sim-bin
  * helper. One session per booted simulator owns a NativeCapture + NativeHid and
@@ -174,6 +177,11 @@ const MJPEG_TRAILER = Buffer.from("\r\n", "ascii");
 // produce no new JPEGs. Replay the already-encoded frame below the client's
 // 2s liveness window instead of re-encoding identical pixels in Swift.
 const MJPEG_IDLE_REPLAY_MS = 1_000;
+/**
+ * Under a bitrate cap, how long a new AVCC viewer waits for H.264 before the
+ * JPEG seed is sent. The forced first keyframe usually lands in 30–60 ms.
+ */
+const AVCC_CAPPED_SEED_GRACE_MS = 250;
 const TOUCH_TAP_MAX_DISTANCE = 0.004;
 
 type TouchGestureLog = {
@@ -378,6 +386,13 @@ export interface DeviceSessionDependencies {
   createDuoRenderer?: (onFailure: (error: DuoRendererError) => void) => Pick<DuoRenderer, "render" | "close">;
   /** `duoHelper` resolves the launchable guest helper (may run `codesign`); call it lazily. */
   createDuoMonitor?: (udid: string, onState: (state: DuoState) => void, duoHelper: () => string) => Pick<DuoStateMonitor, "close" | "refreshOrientation">;
+  /**
+   * Stream bitrate cap in bits/s (null = uncapped). Defaults to the H.264 cap
+   * from SERVE_SIM_MAX_BITRATE (`--max-bitrate`, or the `--tunnel` default).
+   * A cap marks a constrained link: remote MJPEG viewers are paced to it and
+   * the AVCC JPEG seed is deferred (see {@link AVCC_CAPPED_SEED_GRACE_MS}).
+   */
+  maxBitrate?: number | null;
   /** Server-side recording cap; defaults to `MAX_RECORDING_MS`. */
   maxRecordingMs?: number;
   /** How long a capped file is held for its owner; defaults to `RECORDING_HOLD_MS`. */
@@ -522,6 +537,8 @@ export class DeviceSession {
   private axAgent?: AxAgent;
   /** Opt-in rolling frame buffer; created only when first started. */
   private rollingBuffer?: RollingBufferSampler;
+  /** See {@link DeviceSessionDependencies.maxBitrate}. */
+  private readonly maxBitrate: number | null;
 
   constructor(public readonly udid: string, private readonly dependencies?: DeviceSessionDependencies) {
     this.usesInjectedHid = dependencies?.hid != null;
@@ -532,6 +549,10 @@ export class DeviceSession {
     });
     if (!this.usesInjectedHid) void this.warmHomeIndicatorSupport();
     this.capture = dependencies?.capture ?? new NativeCapture(udid);
+    // Silent: NativeCapture already warns about an invalid value.
+    this.maxBitrate = dependencies?.maxBitrate !== undefined
+      ? dependencies.maxBitrate
+      : maxBitrateFromEnv(process.env, () => {}) ?? null;
     this.duo = new DuoPreview({
       createRenderer: (onFailure) => dependencies?.createDuoRenderer
         ? dependencies.createDuoRenderer(onFailure)
@@ -746,6 +767,35 @@ export class DeviceSession {
     }
   }
 
+  /**
+   * The bitrate cap that applies to one viewer: {@link maxBitrate}, except for
+   * a browser on this machine (direct loopback, nothing forwarded), whose
+   * link is never the constraint the cap exists for.
+   */
+  private viewerBitrateCap(req: Pick<IncomingMessage, "socket" | "headers"> | undefined): number | null {
+    return req && isTrustedLoopback(req) ? null : this.maxBitrate;
+  }
+
+  /**
+   * The JPEG seed for a new AVCC viewer, or null once H.264 is flowing. On a
+   * capped (constrained) link the seed — a full-resolution JPEG, often 10×
+   * the first capped keyframe — would sit in front of that keyframe and delay
+   * the first real frame, so H.264 gets {@link AVCC_CAPPED_SEED_GRACE_MS} to
+   * arrive first and the seed only covers a slow encoder start.
+   */
+  private async avccSeedUnlessStreaming(h264Started: Promise<void>, cap: number | null): Promise<Uint8Array | null> {
+    if (cap != null) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const started = await Promise.race([
+        h264Started.then(() => true),
+        new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), AVCC_CAPPED_SEED_GRACE_MS); }),
+      ]);
+      clearTimeout(timer);
+      if (started) return null;
+    }
+    return this.seedJpeg();
+  }
+
   /** One JPEG of the current screen for `GET /screenshot` (starts capture if needed). */
   async snapshotJpeg(): Promise<Uint8Array | null> {
     await this.start();
@@ -811,23 +861,38 @@ export class DeviceSession {
     // slow client drains, so this neither interleaves parts nor grows a queue.
     let writeInFlight = false;
     let lastSentAt = 0;
-    // This viewer's last frame, replayed while the screen is static.
+    // This viewer's newest frame (`latestGen`), replayed while the screen is
+    // static and sent late when pacing or an in-flight write held it back.
+    // `deliveredGen` is the newest one the viewer actually received.
     let replay: Buffer | null = null;
     let replayLength = 0;
+    let latestGen = 0;
+    let deliveredGen = 0;
+    let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+    // Under a bitrate cap (--max-bitrate, or the --tunnel default) bound the
+    // bytes sent so a tunnel never buffers seconds of frames; see ByteRatePacer.
+    const pacer = new ByteRatePacer(this.viewerBitrateCap(req));
+    const closed = () => res.writableEnded || res.destroyed;
     const remember = (jpeg: Uint8Array) => {
       if (!replay || replay.length < jpeg.length) replay = Buffer.allocUnsafe(Math.max(jpeg.length, (replay?.length ?? 0) * 2));
       replay.set(jpeg, 0);
       replayLength = jpeg.length;
+      latestGen++;
     };
-    const writeFrame = async (jpeg: Uint8Array): Promise<void> => {
-      // This can only overlap when the idle replay timer wins the event-loop
-      // turn immediately before a native frame. Prefer the in-flight write and
-      // let the next native frame provide the freshest image.
-      if (writeInFlight || res.writableEnded || res.destroyed) return;
+    // The replay buffer is reused in place as fresh frames arrive. Copy it
+    // for late sends so the bytes stay immutable across backpressure.
+    const replayCopy = () => Buffer.from(replay!.subarray(0, replayLength));
+    const writeFrame = async (jpeg: Uint8Array, gen: number): Promise<void> => {
+      // This can only overlap when a timer wins the event-loop turn
+      // immediately before a native frame. Prefer the in-flight write; the
+      // newer frame is sent from `sendPendingLater` once it completes.
+      if (writeInFlight || closed()) return;
       writeInFlight = true;
+      pacer.sent(jpeg.length, Date.now());
       try {
         if (await writeAndFlush(res, (flushed) => this.writeMjpegFrame(res, jpeg, flushed), writeState)) {
           lastSentAt = Date.now();
+          deliveredGen = Math.max(deliveredGen, gen);
           this.noteStreamFrame("mjpeg");
         }
       } catch (error) {
@@ -837,6 +902,18 @@ export class DeviceSession {
       } finally {
         writeInFlight = false;
       }
+      sendPendingLater();
+    };
+    // Trailing edge: the viewer must end up on the newest frame (the last
+    // frame of an animation) as soon as the budget and socket allow.
+    const sendPendingLater = () => {
+      if (pendingTimer || writeInFlight || closed() || !replay || deliveredGen === latestGen) return;
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        if (writeInFlight || deliveredGen === latestGen) return;
+        if (pacer.delayMs(Date.now()) > 0) sendPendingLater();
+        else void writeFrame(replayCopy(), latestGen);
+      }, pacer.delayMs(Date.now()));
     };
 
     // Subscribing forces an immediate native frame, so only foldables (whose
@@ -845,30 +922,37 @@ export class DeviceSession {
     const seed = this.sharedJpegCopy();
     if (seed) {
       remember(seed);
-      await writeFrame(seed);
+      await writeFrame(seed, latestGen);
     }
     const unsubscribe = await this.capture.subscribeMjpeg(async (frame) => {
+      // Idle-floor re-emits are not skipped even when byte-identical: a
+      // Cloudflare quick tunnel buffers this long GET and only forwards a
+      // frame's tail once more bytes follow (cloudflared#1449), so the floor
+      // is what flushes the last changed frame. Pacing bounds its cost.
       remember(frame.data);
-      await writeFrame(frame.data);
+      if (writeInFlight || pacer.delayMs(Date.now()) > 0) {
+        sendPendingLater();
+        return;
+      }
+      await writeFrame(frame.data, latestGen);
     });
     const idleReplay = setInterval(() => {
-      if (res.writableEnded || res.destroyed) return;
-      if (Date.now() - lastSentAt < MJPEG_IDLE_REPLAY_MS) return;
-      // The replay buffer is reused in place as fresh frames arrive. Copy only
-      // this low-frequency replay so it stays immutable across backpressure.
-      if (replay) void writeFrame(Buffer.from(replay.subarray(0, replayLength)));
+      if (closed() || !replay || writeInFlight) return;
+      if (Date.now() - lastSentAt < MJPEG_IDLE_REPLAY_MS || pacer.delayMs(Date.now()) > 0) return;
+      void writeFrame(replayCopy(), latestGen);
     }, MJPEG_IDLE_REPLAY_MS);
     this.bindSubscription(res, async () => {
       clearInterval(idleReplay);
+      if (pendingTimer) clearTimeout(pendingTimer);
       await unsubscribe();
     });
   }
 
-  handleAvcc(_req: IncomingMessage, res: ServerResponse): void {
-    void this.serveAvcc(res).catch((error) => this.handleStreamError(res, error, "avcc"));
+  handleAvcc(req: IncomingMessage, res: ServerResponse): void {
+    void this.serveAvcc(req, res).catch((error) => this.handleStreamError(res, error, "avcc"));
   }
 
-  private async serveAvcc(res: ServerResponse): Promise<void> {
+  private async serveAvcc(req: IncomingMessage, res: ServerResponse): Promise<void> {
     await this.start();
     if (res.writableEnded || res.destroyed) return;
 
@@ -884,12 +968,15 @@ export class DeviceSession {
     // config and keyframe. The seed is fetched concurrently and dropped if
     // H.264 got there first — painting it then would rewind the picture.
     let streaming = false;
-    void this.seedJpeg().then((seed) => {
+    let markStreaming!: () => void;
+    const h264Started = new Promise<void>((resolve) => { markStreaming = resolve; });
+    void this.avccSeedUnlessStreaming(h264Started, this.viewerBitrateCap(req)).then((seed) => {
       if (seed && !streaming && !res.writableEnded && !res.destroyed) res.write(avccSeed(seed));
     });
 
     const unsubscribe = await this.capture.subscribeAvcc(async (frame) => {
       streaming = true;
+      markStreaming();
       // Zero-copy: hold the native buffer until the bytes reach the OS.
       await writeAndFlush(res, (flushed) => { res.write(frame.data, flushed); });
       this.noteStreamFrame("avcc");
@@ -900,15 +987,16 @@ export class DeviceSession {
   /**
    * `/stream.avcc` over a WebSocket: the same envelopes as {@link handleAvcc}
    * (seed, then the subscription's description/keyframe/deltas), one per
-   * binary message. The upgrade is already authenticated and accepted.
+   * binary message. The upgrade is already authenticated and accepted;
+   * `req` is the upgrade request, used to tell a local viewer from a remote one.
    *
    * TODO(viewer-ack backpressure): the socket write callback only proves the
    * bytes reached the local kernel; a tunnel can still queue seconds of
    * frames. A per-N-frames client ack (skip delta encodes while more than K
    * are unacked) would bound end-to-end latency.
    */
-  attachAvccSocket(ws: AvccMessageSocket): void {
-    void this.serveAvccSocket(ws).catch((error) => {
+  attachAvccSocket(ws: AvccMessageSocket, req?: Pick<IncomingMessage, "socket" | "headers">): void {
+    void this.serveAvccSocket(ws, req).catch((error) => {
       this.streamHealth.avcc.last_error = {
         at: new Date().toISOString(),
         message: redactHome(error instanceof Error ? error.message : String(error)),
@@ -917,7 +1005,7 @@ export class DeviceSession {
     });
   }
 
-  private async serveAvccSocket(ws: AvccMessageSocket): Promise<void> {
+  private async serveAvccSocket(ws: AvccMessageSocket, req: Pick<IncomingMessage, "socket" | "headers"> | undefined): Promise<void> {
     const socket = ws.stream;
     const isClosed = () => socket.destroyed || socket.writableEnded;
     await this.start();
@@ -944,12 +1032,15 @@ export class DeviceSession {
 
     // Same seed race as serveAvcc: drop it if H.264 got there first.
     let streaming = false;
-    void this.seedJpeg().then((seed) => {
+    let markStreaming!: () => void;
+    const h264Started = new Promise<void>((resolve) => { markStreaming = resolve; });
+    void this.avccSeedUnlessStreaming(h264Started, this.viewerBitrateCap(req)).then((seed) => {
       if (seed && !streaming && !closed && !isClosed()) ws.sendBinary(avccSeed(seed));
     });
 
     const unsub = await this.capture.subscribeAvcc(async (frame) => {
       streaming = true;
+      markStreaming();
       if (closed) return;
       const envelopes = splitAvccEnvelopes(frame.data);
       if (envelopes.length === 0) return;
