@@ -39,7 +39,7 @@ export function authBootstrapPage(exchangePath: string): { html: string; csp: st
 })();`;
   const hash = createHash("sha256").update(script).digest("base64");
   const html =
-    `<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer">` +
+    `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">` +
     `<title>serve-sim</title></head><body style="font:14px system-ui,sans-serif;padding:2em">` +
     `<p id="msg">This serve-sim preview requires an auth token.</p>` +
     `<script>${script}</script></body></html>`;
