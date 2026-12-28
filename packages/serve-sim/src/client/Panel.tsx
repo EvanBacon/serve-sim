@@ -25,7 +25,9 @@ export function Panel({
     <aside
       className={`fixed z-35 min-w-0 overflow-hidden bg-panel-bg text-ink-90 backdrop-blur-[18px] [font-family:-apple-system,system-ui,sans-serif] [transition:transform_0.25s_ease,opacity_0.2s_ease] flex flex-col ${chromeClass}`}
       style={{
-        width,
+        // On a phone the panel covers the page instead of overflowing it.
+        width: `max(${width}px, var(--panel-min-width, 0px))`,
+        maxWidth: "calc(100vw - 24px)",
         transform: open ? "translateX(0)" : closedTransform,
         opacity: open ? 1 : 0,
         pointerEvents: open ? "auto" : "none",

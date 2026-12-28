@@ -28,7 +28,7 @@ import {
   type StreamConfig,
 } from "./simulator";
 
-import { Globe, PanelRight, Upload } from "lucide-react";
+import { Globe, Maximize2, PanelRight, Upload } from "lucide-react";
 import { ReloadIcon } from "./icons";
 import { AxDomOverlay } from "./components/ax-dom-overlay";
 import { AxStateProvider } from "./components/ax-state-provider";
@@ -53,7 +53,10 @@ import {
   type CodecPreference,
 } from "./components/stream-settings-tool";
 import { WebKitDevtoolsPanel } from "./components/webkit-devtools-panel";
+import { ImmersiveExitButton } from "./components/immersive-exit-button";
+import { useImmersive } from "./hooks/use-immersive";
 import { useMediaDrop } from "./hooks/use-media-drop";
+import { useMediaQuery } from "./hooks/use-media-query";
 import { useMjpegStream } from "./hooks/use-mjpeg-stream";
 import { STREAM_READ_IDLE_MS, type StreamError } from "./utils/stream-retry";
 import { useAvccStream } from "./hooks/use-avcc-stream";
@@ -104,6 +107,9 @@ import {
   shouldUseDeviceChrome,
   shouldWrapDeviceChrome,
 } from "./utils/chrome-visibility";
+import { TOUCH_POINTER_QUERY, installBrowserGestureGuard } from "./utils/browser-gesture-guard";
+import { openInputSocket, type InputSocket } from "./utils/input-socket";
+import { IMMERSIVE_EXIT_SPACE, PHONE_QUERY, immersiveLayout, phoneFrameWidth } from "./utils/phone-layout";
 import { proxyPreviewConfigForBrowser } from "./utils/preview-config";
 import { selectInitialRightPane } from "../preview-initial-state";
 import { simEndpoint, streamConfigFrom } from "./utils/sim-endpoint";
@@ -156,6 +162,8 @@ function App() {
     if (typeof window === "undefined") return false;
     return window.innerWidth >= DEVICE_SIDEBAR_WIDTH + 520;
   });
+  const phone = useMediaQuery(PHONE_QUERY);
+  const fullscreen = useImmersive();
   const { width: gridPanelWidth, onPointerDown: onGridResize } = useResizableWidth(
     "serve-sim:device-sidebar-width",
     DEVICE_SIDEBAR_WIDTH,
@@ -200,12 +208,14 @@ function App() {
 
   const selectDevice = useCallback((udid: string) => {
     setSelectedUdid(udid);
+    // On a phone the sidebar covers the device that was just picked.
+    if (phone) setGridOpen(false);
     try {
       const u = new URL(window.location.href);
       u.searchParams.set("device", udid);
       window.history.replaceState(null, "", u.toString());
     } catch {}
-  }, []);
+  }, [phone]);
 
   const waitForHelper = useCallback(
     async (udid: string, timeoutMs = 20_000): Promise<boolean> => {
@@ -379,6 +389,8 @@ function App() {
         gridOpen={gridOpen}
         setGridOpen={setGridOpen}
         gridPanelWidth={gridPanelWidth}
+        phone={phone}
+        fullscreen={fullscreen}
         selectedDevtoolsTargetId={selectedDevtoolsTargetId}
         setSelectedDevtoolsTargetId={setSelectedDevtoolsTargetId}
         streaming={streaming}
@@ -388,10 +400,10 @@ function App() {
   } else {
     // Sidebar floats 12px off the left edge; keep a 24px gap to the placeholder.
     // Closed inset matches the right page margin so neither side leaves a rail.
-    const leftPad = gridOpen ? 12 + gridPanelWidth + 24 : 24;
+    const leftPad = gridOpen && !phone ? 12 + gridPanelWidth + 24 : 24;
     mainView = (
       <div
-        className="h-screen flex flex-col items-center justify-center gap-3 bg-page font-system box-border [transition:padding_0.25s_ease]"
+        className="h-dvh flex flex-col items-center justify-center gap-3 bg-page font-system box-border [transition:padding_0.25s_ease]"
         style={{ paddingLeft: leftPad, paddingRight: 24 }}
       >
         {selectedDevice ? (
@@ -443,12 +455,12 @@ function App() {
       />
       <ResizeHandle
         panelWidth={gridPanelWidth}
-        visible={gridOpen}
+        visible={gridOpen && !phone}
         onPointerDown={onGridResize}
         ariaLabel="Resize simulators sidebar"
         side="left"
       />
-      <DeviceSidebarToggle open={gridOpen} onClick={() => setGridOpen(true)} />
+      <DeviceSidebarToggle open={gridOpen || (isStreaming && fullscreen.immersive)} onClick={() => setGridOpen(true)} />
     </>
   );
 }
@@ -467,6 +479,8 @@ interface AppWithConfigProps {
   gridOpen: boolean;
   setGridOpen: React.Dispatch<React.SetStateAction<boolean>>;
   gridPanelWidth: number;
+  phone: boolean;
+  fullscreen: ReturnType<typeof useImmersive>;
   selectedDevtoolsTargetId: string | null;
   setSelectedDevtoolsTargetId: React.Dispatch<React.SetStateAction<string | null>>;
   streaming: boolean;
@@ -487,6 +501,8 @@ function AppWithConfig({
   gridOpen,
   setGridOpen,
   gridPanelWidth,
+  phone,
+  fullscreen: { immersive, enter: enterImmersive, exit: exitImmersive },
   selectedDevtoolsTargetId,
   setSelectedDevtoolsTargetId,
   streaming,
@@ -561,6 +577,9 @@ function AppWithConfig({
     });
   }, [hideChrome]);
   const foldable = (displays?.length ?? 0) > 1;
+  const touchPointer = useMediaQuery(TOUCH_POINTER_QUERY);
+  // A bezel inside a phone's own bezel only shrinks the touch targets.
+  const bareScreen = hideChrome || phone || immersive;
   // The server can pin the stream codec (`serve-sim --codec mjpeg`) for hosts
   // whose hardware can't encode H.264 — e.g. VMs lacking the high/low-latency
   // H.264 profiles. Treat that as a hard override the viewer can't switch off.
@@ -636,7 +655,7 @@ function AppWithConfig({
     : null;
   const useChrome = !foldable && !!chromeLayoutCandidate && shouldUseDeviceChrome({
     hasChrome: !!activeChrome,
-    hideChrome,
+    hideChrome: bareScreen,
   });
   // Wrap whenever chrome *could* be shown. Toggling hideChrome or rotating
   // only fades the bezel / turns the device — remounting DeviceKitChrome would
@@ -673,33 +692,25 @@ function AppWithConfig({
 
   // Touch/button relay via direct WebSocket
   const wsRef = useRef<WebSocket | null>(null);
+  const inputSocketRef = useRef<InputSocket | null>(null);
+  const [inputReady, setInputReady] = useState(false);
   const pendingWsMessagesRef = useRef<QueuedWsMessage[]>([]);
   useEffect(() => {
-    let stopped = false;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let currentWs: WebSocket | null = null;
     pendingWsMessagesRef.current = [];
-
-    const scheduleReconnect = () => {
-      if (stopped || reconnectTimer) return;
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        connect();
-      }, 1000);
-    };
-
-    const connect = () => {
-      const ws = new WebSocket(config.wsUrl);
-      ws.binaryType = "arraybuffer";
-      currentWs = ws;
-      wsRef.current = ws;
-      ws.onopen = () => {
+    const input = openInputSocket({
+      url: config.wsUrl,
+      onSocket: (ws) => {
+        wsRef.current = ws;
+        setInputReady(false);
+      },
+      onOpen: (ws) => {
+        setInputReady(true);
         pendingWsMessagesRef.current = flushWsMessageQueue(
           ws,
           pendingWsMessagesRef.current,
         );
-      };
-      ws.onmessage = (ev) => {
+      },
+      onMessage: (ev) => {
         // Server -> client screen-config push (tag 0x82): [tag][JSON].
         if (!(ev.data instanceof ArrayBuffer)) return;
         const bytes = new Uint8Array(ev.data);
@@ -711,6 +722,14 @@ function AppWithConfig({
           try {
             const reply = JSON.parse(new TextDecoder().decode(bytes.subarray(1)));
             if (reply.ok === false) { setPendingHinge(null); toast.error("Could not change the simulator fold pose."); }
+          } catch {}
+          return;
+        }
+        if (bytes[0] === 0x84) {
+          // Only a refusal has a reason (e.g. Device Hub owns the simulator's input).
+          try {
+            const { error } = JSON.parse(new TextDecoder().decode(bytes.subarray(1)));
+            if (error) toast.error(error, { id: "input-refused" });
           } catch {}
           return;
         }
@@ -727,23 +746,12 @@ function AppWithConfig({
               : cfg,
           );
         } catch {}
-      };
-      ws.onclose = () => {
-        if (wsRef.current === ws) wsRef.current = null;
-        scheduleReconnect();
-      };
-      ws.onerror = () => {
-        ws.close();
-      };
-    };
-
-    connect();
-
+      },
+    });
+    inputSocketRef.current = input;
     return () => {
-      stopped = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      if (wsRef.current === currentWs) wsRef.current = null;
-      currentWs?.close();
+      inputSocketRef.current = null;
+      input.close();
     };
   }, [config.wsUrl]);
 
@@ -756,8 +764,15 @@ function AppWithConfig({
     );
   }, []);
 
-  const onStreamTouch = useCallback((data: any) => sendWs(0x03, data), [sendWs]);
-  const onStreamMultiTouch = useCallback((data: any) => sendWs(0x05, data), [sendWs]);
+  // `t` lets the server replay touches a slow network bunched together at the
+  // finger's own pace. `ack` on the first one reports input the simulator refuses.
+  const sendTouch = useCallback((tag: number, data: { type: string; t?: number }) => {
+    const begin = data.type === "begin";
+    sendWs(tag, { ...data, t: data.t ?? performance.now(), ...(begin ? { ack: 1 } : {}) });
+    if (begin) inputSocketRef.current?.check();
+  }, [sendWs]);
+  const onStreamTouch = useCallback((data: { type: string; t?: number }) => sendTouch(0x03, data), [sendTouch]);
+  const onStreamMultiTouch = useCallback((data: { type: string; t?: number }) => sendTouch(0x05, data), [sendTouch]);
   const onStreamButton = useCallback((button: string) => sendWs(0x04, { button }), [sendWs]);
   // Duo fold: pinch / Alt-drag / ctrl-wheel. Plain swipes and scroll stay with the sim.
   const [pendingHinge, setPendingHinge] = useState<number | null>(null);
@@ -1144,8 +1159,13 @@ function AppWithConfig({
     : panelOpen
     ? toolsPanelWidth
     : 0;
+  const immersiveFit = immersiveLayout(viewportWidth, viewportHeight, containerAspectRatioValue);
   // Duo never exposes corner-resize — always the largest frame that fits the viewport.
-  const simulatorFrameWidth = foldable
+  const simulatorFrameWidth = immersive
+    ? immersiveFit.width
+    : phone
+    ? phoneFrameWidth(viewportWidth, viewportHeight, containerAspectRatioValue)
+    : foldable
     ? getSimulatorFrameMaxWidth(
         containerDefaultWidth,
         Math.max(240, viewportWidth - (gridOpen ? gridPanelWidth : 0) - rightPanelWidthPx - 96),
@@ -1174,16 +1194,20 @@ function AppWithConfig({
     const shiftNeeded = 2 * overlap;
     return shiftNeeded <= panelWidthPx + PANEL_GAP ? shiftNeeded : 0;
   };
-  const shiftForRightPanel = foldable ? rightPanelWidthPx : shiftToClear(rightPanelWidthPx);
-  const shiftForLeftPanel = foldable ? (gridOpen ? gridPanelWidth : 0) : shiftToClear(gridOpen ? gridPanelWidth : 0);
+  const panelsOverlay = phone || immersive;
+  const shiftForRightPanel = panelsOverlay ? 0 : foldable ? rightPanelWidthPx : shiftToClear(rightPanelWidthPx);
+  const shiftForLeftPanel = panelsOverlay ? 0 : foldable ? (gridOpen ? gridPanelWidth : 0) : shiftToClear(gridOpen ? gridPanelWidth : 0);
 
   return (
     <AxStateProvider endpoint={axOverlayEnabled ? config?.axEndpoint : undefined}>
     <div
-      className="flex flex-col items-center justify-center h-screen bg-page py-6 gap-3 font-system box-border"
+      className="flex flex-col items-center justify-center h-dvh bg-page gap-3 font-system box-border"
       style={{
-        paddingLeft: 24 + shiftForLeftPanel,
-        paddingRight: 24 + shiftForRightPanel,
+        paddingTop: immersive ? 0 : phone ? 12 : 24,
+        paddingBottom: immersive ? (immersiveFit.exit === "below" ? IMMERSIVE_EXIT_SPACE : 0) : phone ? 12 : 24,
+        paddingLeft: immersive ? 0 : phone ? 12 : 24 + shiftForLeftPanel,
+        paddingRight: immersive ? 0 : phone ? 12 : 24 + shiftForRightPanel,
+        background: immersive ? "#000" : undefined,
         // No padding slide while the device turns: the rotor carries the motion.
         transition:
           simulatorResize.isResizing || simulatorResize.isInertia || rotationInFlight
@@ -1198,7 +1222,7 @@ function AppWithConfig({
           transition: rotationInFlight ? "none" : simulatorFrameLayoutTransition(simulatorResize),
         }}
       >
-        <SimulatorToolbar
+        {!immersive && <SimulatorToolbar
           exec={noHostShell}
           onRotate={rotateDevice}
           orientation={currentOrientation}
@@ -1230,8 +1254,8 @@ function AppWithConfig({
               maxWidth: "min(230px, calc(100vw - 170px))",
             }}
           />
-          <StreamStatusPill streaming={streaming} error={streamError} />
-        </SimulatorToolbar>
+          <StreamStatusPill streaming={streaming && inputReady} error={streamError} />
+        </SimulatorToolbar>}
         <div
           ref={simContainerRef}
           className="relative max-h-full select-none"
@@ -1362,7 +1386,7 @@ function AppWithConfig({
               <span className="text-[13px] font-medium">Drop media or .ipa</span>
             </div>
           )}
-          {!foldable && (
+          {!foldable && !phone && !immersive && (
             <>
               <SimulatorResizeCornerHandle
                 simulatorResize={simulatorResize}
@@ -1385,7 +1409,7 @@ function AppWithConfig({
             </>
           )}
         </div>
-        <div ref={simActionsRef} className={foldable ? "inline-flex items-center justify-center gap-2" : SIM_ACTIONS_ROW_CLASS}>
+        {!immersive && <div ref={simActionsRef} className={foldable && !phone ? "inline-flex items-center justify-center gap-2" : SIM_ACTIONS_ROW_CLASS}>
           <SimulatorToolbar
             exec={noHostShell}
             onRotate={rotateDevice}
@@ -1395,7 +1419,7 @@ function AppWithConfig({
             deviceRuntime={deviceRuntime}
             streaming={streaming}
             aria-label="Simulator actions"
-            style={foldable
+            style={foldable && !phone
               ? {
                   alignSelf: "center",
                   minWidth: 0,
@@ -1408,8 +1432,9 @@ function AppWithConfig({
                 }
               : SIM_ACTIONS_PILL_STYLE}
           >
-            <SimulatorToolbar.Actions style={foldable ? undefined : SIM_ACTIONS_BUTTONS_STYLE}>
-              {canReloadApp(currentApp) && (
+            <SimulatorToolbar.Actions style={foldable && !phone ? undefined : SIM_ACTIONS_BUTTONS_STYLE}>
+              {/* Relaunching is a host action, which a phone on a tunnel cannot use. */}
+              {canReloadApp(currentApp) && (!phone || currentApp?.isReactNative) && (
                 <SimulatorToolbar.Button
                   aria-label={currentApp?.isReactNative ? "Reload React Native bundle" : "Relaunch app"}
                   title={currentApp?.isReactNative ? "Reload (R, ⌘R) · ⇧-click to restart app" : "Relaunch app"}
@@ -1426,16 +1451,28 @@ function AppWithConfig({
                 title="Home"
                 onClick={(e) => {
                   e.preventDefault();
-                  void hostAction("home", { udid: config.device, watch: deviceType === "watch" });
+                  // Host actions are refused through a tunnel; the input socket is not.
+                  // Only a watch needs the host's Simulator.app menu.
+                  if (deviceType === "watch") void hostAction("home", { udid: config.device, watch: true });
+                  else sendWs(0x04, { button: "home" });
                 }}
               />
-              <SimulatorToolbar.ScreenshotButton
-                title="Screenshot"
-                onClick={(e) => { e.preventDefault(); void screenshot.capture(); }}
-              />
-              <RecordToolbarButton state={screenRecording.state} onToggle={screenRecording.toggle} />
+              {!phone && (
+                <>
+                  <SimulatorToolbar.ScreenshotButton
+                    title="Screenshot"
+                    onClick={(e) => { e.preventDefault(); void screenshot.capture(); }}
+                  />
+                  <RecordToolbarButton state={screenRecording.state} onToggle={screenRecording.toggle} />
+                </>
+              )}
               <SimulatorToolbar.RotateButton title="Rotate device" />
-              {!foldable && !!activeChrome && (
+              {(phone || touchPointer) && (
+                <SimulatorToolbar.Button aria-label="Fullscreen" title="Fullscreen" onClick={enterImmersive}>
+                  <Maximize2 size={18} strokeWidth={2} />
+                </SimulatorToolbar.Button>
+              )}
+              {!foldable && !phone && !!activeChrome && (
                 <ChromeToolbarButton
                   hideChrome={hideChrome}
                   onToggle={() => setHideChrome((hidden) => !hidden)}
@@ -1443,11 +1480,11 @@ function AppWithConfig({
               )}
               {foldable && (
                 <>
-                  <AxToolbarButton
+                  {!phone && <AxToolbarButton
                     overlayEnabled={axOverlayEnabled}
                     streaming={streaming}
                     onToggleOverlay={() => setAxOverlayEnabled((enabled) => !enabled)}
-                  />
+                  />}
                   <span aria-hidden className="mx-1 h-4 w-px shrink-0 bg-ink/15" />
                   <DeviceHingeControls
                     orientation={currentOrientation}
@@ -1459,7 +1496,7 @@ function AppWithConfig({
               )}
             </SimulatorToolbar.Actions>
           </SimulatorToolbar>
-          {!foldable && (
+          {!foldable && !phone && (
             <SimulatorToolbar
               exec={noHostShell}
               onRotate={rotateDevice}
@@ -1485,40 +1522,41 @@ function AppWithConfig({
               />
             </SimulatorToolbar>
           )}
-        </div>
+        </div>}
       </div>
+      {immersive && <ImmersiveExitButton placement={immersiveFit.exit} onClick={exitImmersive} />}
 
       {/* The left device sidebar + its rail live in App so they persist across
           stream swaps; AppWithConfig only renders the streaming-specific UI. */}
 
       {/* Right-edge rail: tools + WebKit DevTools. */}
       <div
-        className={`fixed top-3 right-3 flex flex-col gap-1 p-1 bg-panel-bg border border-ink/8 rounded-[10px] backdrop-blur-[12px] [-webkit-backdrop-filter:blur(12px)] [transition:opacity_0.18s_ease] z-40 ${(panelOpen || devtoolsOpen) ? "opacity-0 pointer-events-none" : "opacity-100 pointer-events-auto"}`}
+        className={`fixed top-3 right-3 pointer-coarse:top-0.5 pointer-coarse:right-1 flex flex-col gap-1 p-1 bg-panel-bg border border-ink/8 rounded-[10px] backdrop-blur-[12px] [-webkit-backdrop-filter:blur(12px)] [transition:opacity_0.18s_ease] z-40 ${phone ? "border-transparent! bg-transparent! backdrop-blur-none!" : ""} ${(panelOpen || devtoolsOpen || immersive || (phone && gridOpen)) ? "opacity-0 pointer-events-none" : "opacity-100 pointer-events-auto"}`}
       >
         <button
           onClick={() => {
             setDevtoolsOpen(false);
             setPanelOpen((o) => !o);
           }}
-          className="w-[30px] h-[30px] flex items-center justify-center bg-transparent border-none rounded-md text-icon cursor-pointer [transition:background_0.15s_ease,color_0.15s_ease] hover:bg-ink/8 hover:text-ink"
+          className="w-[30px] h-[30px] pointer-coarse:size-11 flex items-center justify-center bg-transparent border-none rounded-md text-icon cursor-pointer [transition:background_0.15s_ease,color_0.15s_ease] hover:bg-ink/8 hover:text-ink"
           aria-label="Open tools panel"
           aria-pressed={panelOpen}
           title="Tools"
         >
           <PanelRight size={18} strokeWidth={1.75} />
         </button>
-        <button
+        {!phone && <button
           onClick={() => {
             setPanelOpen(false);
             setDevtoolsOpen((o) => !o);
           }}
-          className="w-[30px] h-[30px] flex items-center justify-center bg-transparent border-none rounded-md text-icon cursor-pointer [transition:background_0.15s_ease,color_0.15s_ease] hover:bg-ink/8 hover:text-ink"
+          className="w-[30px] h-[30px] pointer-coarse:size-11 flex items-center justify-center bg-transparent border-none rounded-md text-icon cursor-pointer [transition:background_0.15s_ease,color_0.15s_ease] hover:bg-ink/8 hover:text-ink"
           aria-label="Open WebKit DevTools"
           aria-pressed={devtoolsOpen}
           title="WebKit DevTools"
         >
           <Globe size={18} strokeWidth={1.75} />
-        </button>
+        </button>}
       </div>
 
       <ToolsPanel
@@ -1534,14 +1572,14 @@ function AppWithConfig({
         onCodecPreferenceChange={setCodecPreference}
         activeCodec={useAvccVideo ? "h264" : "mjpeg"}
         avccSupported={avcc.supported}
-        chromeAvailable={!!activeChrome && !foldable}
+        chromeAvailable={!!activeChrome && !foldable && !phone}
         hideChrome={hideChrome}
         onHideChromeChange={setHideChrome}
         width={toolsPanelWidth}
       />
       <ResizeHandle
         panelWidth={toolsPanelWidth}
-        visible={panelOpen}
+        visible={panelOpen && !phone}
         onPointerDown={onToolsResize}
         ariaLabel="Resize tools panel"
       />
@@ -1560,7 +1598,7 @@ function AppWithConfig({
       />
       <ResizeHandle
         panelWidth={devtoolsPanelWidth}
-        visible={devtoolsOpen}
+        visible={devtoolsOpen && !phone}
         onPointerDown={onDevtoolsResize}
         ariaLabel="Resize WebKit DevTools panel"
       />
@@ -1569,4 +1607,5 @@ function AppWithConfig({
   );
 }
 
+installBrowserGestureGuard();
 createRoot(document.getElementById("root")!).render(<App />);
