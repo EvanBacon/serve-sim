@@ -89,11 +89,13 @@ const clientJs = await bundleBrowserClient("src/client/client.tsx");
 console.log(`client bundle     ${kb(clientJs.length)}`);
 
 // ─── 2. Inline client into preview HTML, base64-encode for the define ────
+// Blocks tagged `data-sim-asset` are split back out at runtime into
+// content-hashed, cacheable, compressed files (src/preview-assets.ts).
 
 // Committed ICO copy of Simulator.app's AppIcon, inlined as a data URI so the
 // preview tab shows the same icon as the native app.
 const faviconBytes = readFileSync(resolve(root, "src/client/simulator-icon.ico"));
-const faviconTag = `<link rel="icon" type="image/x-icon" href="data:image/x-icon;base64,${faviconBytes.toString("base64")}">`;
+const faviconTag = `<link rel="icon" type="image/x-icon" data-sim-asset="favicon.ico" href="data:image/x-icon;base64,${faviconBytes.toString("base64")}">`;
 console.log(`favicon           ${kb(faviconBytes.length)}`);
 
 const html = `<!doctype html>
@@ -104,11 +106,11 @@ const html = `<!doctype html>
 <title>Simulator Preview</title>
 ${faviconTag}
 <style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}</style>
-<style>${tailwindCss}</style>
+<style data-sim-asset="styles.css">${tailwindCss}</style>
 </head><body>
 <div id="root"></div>
 <!--__SIM_PREVIEW_CONFIG__-->
-<script type="module">${clientJs}</script>
+<script type="module" data-sim-asset="client.js">${clientJs}</script>
 </body></html>`;
 
 const htmlB64 = Buffer.from(html).toString("base64");
