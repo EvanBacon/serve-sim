@@ -18,18 +18,17 @@ export function SettingSwitch({
       aria-label={label}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`relative h-[18px] w-8 shrink-0 rounded-full border-none p-0 [transition:background_0.15s] ${
-        disabled
-          ? "cursor-default bg-ink/20"
-          : checked
-            ? "cursor-pointer bg-tint"
-            : "cursor-pointer bg-ink/20"
-      }`}
+      className={`flex shrink-0 items-center justify-end rounded-full border-none bg-transparent p-0 ${disabled ? "cursor-default" : "cursor-pointer"}`}
     >
+      {/* The pill is a child so touch screens can grow the target around it. */}
       <span
-        className={`absolute top-[2px] size-[14px] rounded-full shadow-[0_1px_2px_rgba(0,0,0,0.2)] [transition:left_0.15s] ${disabled ? "bg-white/50" : "bg-white"}`}
-        style={{ left: checked ? 16 : 2 }}
-      />
+        className={`relative block h-[18px] w-8 rounded-full [transition:background_0.15s] ${checked && !disabled ? "bg-tint" : "bg-ink/20"}`}
+      >
+        <span
+          className={`absolute top-[2px] size-[14px] rounded-full shadow-[0_1px_2px_rgba(0,0,0,0.2)] [transition:left_0.15s] ${disabled ? "bg-white/50" : "bg-white"}`}
+          style={{ left: checked ? 16 : 2 }}
+        />
+      </span>
     </button>
   );
 }
