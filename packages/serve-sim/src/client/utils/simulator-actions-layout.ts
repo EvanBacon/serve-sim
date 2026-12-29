@@ -31,6 +31,12 @@ export const SIM_ACTIONS_PILL_STYLE: CSSProperties = {
   borderRadius: 18,
 };
 
+/**
+ * Slimmer sides, so that at 320px the four phone actions (188px) still fit the
+ * one row that `PHONE_CHROME_HEIGHT` reserves.
+ */
+export const PHONE_ACTIONS_PILL_STYLE: CSSProperties = { ...SIM_ACTIONS_PILL_STYLE, padding: "6px 4px" };
+
 /** The buttons inside the pill: wrap (centered) instead of overflowing it. */
 export const SIM_ACTIONS_BUTTONS_STYLE: CSSProperties = {
   flexWrap: "wrap",

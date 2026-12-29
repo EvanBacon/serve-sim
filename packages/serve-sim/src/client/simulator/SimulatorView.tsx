@@ -531,7 +531,6 @@ export function SimulatorView({
     const noteFrame = () => {
       if (sawAnyFrame) return;
       sawAnyFrame = true;
-      setPictureUrl(url);
       if (startupWatchdog) clearTimeout(startupWatchdog);
       // A frame after the timeout disproves the stall; leave other errors.
       setError((prev) => (prev === STREAM_STALL_ERROR ? null : prev));
@@ -942,6 +941,8 @@ export function SimulatorView({
               const el = e.currentTarget;
               if (el.naturalWidth > 0 && el.naturalHeight > 0) {
                 if (!relayMode) {
+                  // Not in noteFrame: the side fetch can see a frame before this image shows one.
+                  setPictureUrl(url);
                   const watchdog = directImageFrameRef.current;
                   if (watchdog?.streamUrl === streamUrl) watchdog.noteFrame();
                   else earlyImageLoadRef.current = streamUrl;

@@ -104,13 +104,16 @@ export class ViewerAckWindow {
   /** Resolves when the link has room for another frame. */
   async ready(): Promise<void> {
     const started = this.clock.now();
+    let held = false;
     for (;;) {
       const now = this.clock.now();
       // Room now, or due a heartbeat. Acks and queue age change while waiting.
       if (this.hasRoom(now) || now - started >= HEARTBEAT_MS) {
-        this.adapt(now, now - started);
+        // Passing straight through is not a hold, though the clock still moved.
+        this.adapt(now, held ? now - started : 0);
         return;
       }
+      held = true;
       await new Promise<void>((resolve) => {
         const timer = this.clock.setTimeout(resolve, HEARTBEAT_MS - (now - started));
         this.wake = () => {

@@ -197,12 +197,18 @@ interface ViewerTouch {
   down: boolean;
 }
 
-/** The `touches` of a 0x05 frame, or undefined when absent or malformed. */
+/** Contact slots of the digitizer; `IndigoFingerMessage.maxFingers`. */
+const MAX_TOUCH_SLOTS = 5;
+
+/** The `touches` of a 0x05 frame, or undefined when the digitizer can't take them. */
 function touchContacts(touches: unknown): TouchFinger[] | undefined {
   if (!Array.isArray(touches)) return undefined;
   const valid = touches.every((touch) =>
-    typeof touch === "object" && touch !== null && [touch.id, touch.x, touch.y].every(Number.isFinite));
-  return valid ? touches.map(({ id, x, y }) => ({ id, x, y })) : undefined;
+    typeof touch === "object" && touch !== null && [touch.x, touch.y].every(Number.isFinite) &&
+    Number.isInteger(touch.id) && touch.id >= 1 && touch.id <= MAX_TOUCH_SLOTS);
+  // Distinct slots also bound the count.
+  if (!valid || new Set(touches.map(({ id }) => id)).size !== touches.length) return undefined;
+  return touches.map(({ id, x, y }) => ({ id, x, y }));
 }
 
 /**
@@ -555,8 +561,12 @@ export class DeviceSession {
   private readonly hidSockets = new Set<HidSocket>();
   /** The finger a browser viewer has down, and how to lift it. */
   private heldViewerTouch?: { ws: HidSocket; endFrame: Buffer };
-  /** Contacts the guest currently sees; the last lift needs their positions. */
+  /** Contacts last sent; the last lift needs their positions. */
   private fingersDown: TouchFinger[] = [];
+  /** Contacts the guest is known to have, which a failed send falls back to. */
+  private fingersDelivered: TouchFinger[] = [];
+  /** Every slot used since all fingers were last up, where it was last sent. */
+  private readonly gestureFingers = new Map<number, TouchFinger>();
   private readonly duo: DuoPreview;
   private duoMonitor?: Pick<DuoStateMonitor, "close" | "refreshOrientation">;
   private followedCover?: boolean;
@@ -1796,8 +1806,8 @@ export class DeviceSession {
         const m = withoutAck(raw);
         this.recordTouchEvent(m);
         // The single-touch message always drives finger 1.
-        this.fingersDown = m.type === "end" ? [] : [{ id: 1, x: m.x, y: m.y }];
-        return this.hid.touch(m.type as "begin" | "move" | "end", m.x, m.y, W, H, m.edge ?? 0);
+        return this.sendContacts(m.type === "end" ? [] : [{ id: 1, x: m.x, y: m.y }], () =>
+          this.hid.touch(m.type as "begin" | "move" | "end", m.x, m.y, W, H, m.edge ?? 0));
       }
       case 0x04: {
         const raw = json<{ button: string; page?: number; usage?: number; phase?: string; ack?: number }>();
@@ -1826,17 +1836,17 @@ export class DeviceSession {
         const m = json<{ type: string; x1: number; y1: number; x2: number; y2: number; touches?: unknown }>();
         if (!m) break;
         const contacts = touchContacts(m.touches);
+        if (m.touches != null && !contacts) return false;
         const refused = this.inputRefusal(await this.legacyInputShadowed());
         if (refused !== null) return refused;
         this.recordHidEvent(tag, m);
         if (contacts) {
-          const lifted = this.fingersDown;
-          this.fingersDown = contacts;
-          if (contacts.length > 0) return (await this.hid.touches(contacts, true, W, H)) !== false;
-          return lifted.length === 0 || (await this.hid.touches(lifted, false, W, H)) !== false;
+          if (contacts.length === 0) return this.liftContacts(W, H);
+          return (await this.sendContacts(contacts, () => this.hid.touches(contacts, true, W, H))) !== false;
         }
-        this.fingersDown = m.type === "end" ? [] : [{ id: 1, x: m.x1, y: m.y1 }, { id: 2, x: m.x2, y: m.y2 }];
-        return (await this.hid.multiTouch(m.type as "begin" | "move" | "end", m.x1, m.y1, m.x2, m.y2, W, H)) !== false;
+        const pair = m.type === "end" ? [] : [{ id: 1, x: m.x1, y: m.y1 }, { id: 2, x: m.x2, y: m.y2 }];
+        return (await this.sendContacts(pair, () =>
+          this.hid.multiTouch(m.type as "begin" | "move" | "end", m.x1, m.y1, m.x2, m.y2, W, H))) !== false;
       }
       case 0x06: {
         const m = json<{ type: string; usage: number }>();
@@ -1952,6 +1962,52 @@ export class DeviceSession {
         break;
       }
     }
+  }
+
+  /**
+   * Send a touch frame that leaves `contacts` down. Frames are handed over in
+   * the order they arrive, without waiting for the previous one, so the
+   * contacts are noted at once and taken back if the guest never got them.
+   */
+  private async sendContacts<T>(contacts: TouchFinger[], send: () => Promise<T>): Promise<T | false> {
+    this.fingersDown = contacts;
+    for (const contact of contacts) this.gestureFingers.set(contact.id, contact);
+    const used = [...this.gestureFingers.values()];
+    let result: T | false = false;
+    try {
+      result = await send();
+    } finally {
+      if (result !== false) {
+        this.fingersDelivered = contacts;
+        // Keep the slots a newer touch has taken since.
+        if (contacts.length === 0) {
+          for (const finger of used) if (this.gestureFingers.get(finger.id) === finger) this.gestureFingers.delete(finger.id);
+        }
+      } else if (this.fingersDown === contacts) {
+        // A newer frame would have its own outcome.
+        this.fingersDown = this.fingersDelivered;
+      }
+    }
+    return result;
+  }
+
+  /** Lift every finger. */
+  private async liftContacts(W: number, H: number): Promise<boolean> {
+    // An earlier lift may still be on its way; the guest ignores a second one.
+    const down = this.fingersDown.length > 0 ? this.fingersDown : this.fingersDelivered;
+    const [first] = down;
+    if (!first) return true;
+    // Name the fingers that left earlier too. The guest holds on to finger 1 when
+    // it leaves before the others, and then pans on the next pinch.
+    const lifted = [...down, ...[...this.gestureFingers.values()].filter(({ id }) => !down.some((finger) => finger.id === id))];
+    const none: TouchFinger[] = [];
+    return this.sendContacts(none, async () => {
+      if ((await this.hid.touches(lifted, false, W, H)) !== false) return true;
+      // The multi-touch message can fail on its own (its layout is Xcode's). The
+      // plain one still ends the touch, unless a newer frame has arrived meanwhile.
+      if (this.fingersDown !== none) return false;
+      return (await this.hid.touch("end", first.x, first.y, W, H, 0)) !== false;
+    });
   }
 
   private recordTouchEvent(payload: { type: string; x: number; y: number; edge?: number }): void {
