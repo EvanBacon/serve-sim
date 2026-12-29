@@ -44,6 +44,8 @@ class FakeWebSocket {
       else if (mode === "fail") { this.onerror?.(); this.onclose?.(); }
     });
   }
+  sent: number[][] = [];
+  send(data: ArrayBuffer) { this.sent.push([...new Uint8Array(data)]); }
   message(bytes: number[]) { this.onmessage?.({ data: new Uint8Array(bytes).buffer }); }
   close() {
     if (this.closed) return;
@@ -63,6 +65,8 @@ class FakeDecoder {
   static reject = new Set<string>();
   static throwOn = new Set<string>();
   state: "unconfigured" | "configured" | "closed" = "unconfigured";
+  decodeQueueSize = 0;
+  ondequeue: (() => void) | null = null;
   constructor(private readonly init: { output: (frame: unknown) => void; error: (err: Error) => void }) {
     FakeDecoder.instances.push(this);
   }
@@ -505,15 +509,21 @@ describe("useAvccStream decoder acceleration fallback", () => {
     expect(decoderErrors).toBe(0);
   });
 
-  test("a hardware decoder that fails after it was decoding still drops to MJPEG (screen-recorder starvation)", async () => {
+  test("a decoder that fails mid-stream is replaced over a fresh connection, and only a repeat offender drops to MJPEG", async () => {
     await mount();
     await act(async () => { await wait(5); });
-    await feed(FakeWebSocket.instances[0]!);
-    expect(painted).toBe(1);
-    await act(async () => { FakeDecoder.instances[0]!.fail(); await wait(5); });
+    for (let i = 0; i < 3; i++) {
+      await feed(FakeWebSocket.instances[i]!);
+      expect(painted).toBe(i + 1);
+      await act(async () => { FakeDecoder.instances[i]!.fail(); await wait(5); });
+      expect(decoderErrors).toBe(0);
+      expect(FakeWebSocket.instances.length).toBe(i + 2);
+    }
+    expect(FakeDecoder.configured).toEqual(["prefer-hardware", "no-preference", "no-preference"]);
+    await feed(FakeWebSocket.instances[3]!);
+    await act(async () => { FakeDecoder.instances[3]!.fail(); await wait(5); });
     expect(decoderErrors).toBe(1);
-    expect(FakeDecoder.configured).toEqual(["prefer-hardware"]);
-    expect(FakeWebSocket.instances.length).toBe(1);
+    expect(FakeWebSocket.instances.length).toBe(4);
   });
 
   test("a decoder error between connections doesn't make a later, unrelated retry immediate", async () => {
@@ -595,5 +605,37 @@ describe("useAvccStream decoder acceleration fallback", () => {
     expect(fetches.length).toBe(2);
     expect(painted).toBe(1);
     expect(decoderErrors).toBe(0);
+  });
+});
+
+describe("useAvccStream acknowledgements", () => {
+  const acks = () => FakeWebSocket.instances[0]!.sent.map(([tag, ...count]) => {
+    expect(tag).toBe(0x01);
+    return new DataView(new Uint8Array(count).buffer).getUint32(0);
+  });
+
+  test("announces itself, then counts every message handled", async () => {
+    await mount();
+    await act(async () => { await wait(5); });
+    expect(acks()).toEqual([0]);
+    await act(async () => {
+      FakeWebSocket.instances[0]!.message(DESCRIPTION);
+      FakeWebSocket.instances[0]!.message(KEYFRAME);
+    });
+    expect(acks()).toEqual([0, 1, 2]);
+  });
+
+  test("a decoder that falls behind holds acknowledgements until it catches up", async () => {
+    await mount();
+    await act(async () => { await wait(5); });
+    const ws = FakeWebSocket.instances[0]!;
+    await act(async () => { ws.message(DESCRIPTION); ws.message(KEYFRAME); });
+    const decoder = FakeDecoder.instances[0]!;
+    decoder.decodeQueueSize = 4;
+    await act(async () => { ws.message(KEYFRAME); });
+    expect(acks().at(-1)).toBe(2);
+    decoder.decodeQueueSize = 1;
+    decoder.ondequeue?.();
+    expect(acks().at(-1)).toBe(3);
   });
 });

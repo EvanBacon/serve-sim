@@ -36,4 +36,19 @@ final class StreamBitrateTests: XCTestCase {
         XCTAssertEqual(StreamBitrate.average(width: 1206, height: 2622, fps: 60, cap: 0), 18_972_792)
         XCTAssertEqual(StreamBitrate.average(width: 1206, height: 2622, fps: 60, cap: nil), 18_972_792)
     }
+
+    func testASlowLinkLowersTheBitrateButNotBelowReadable() {
+        XCTAssertEqual(StreamBitrate.scaled(5_000_000, by: 1), 5_000_000)
+        XCTAssertEqual(StreamBitrate.scaled(5_000_000, by: 0.5), 2_500_000)
+        XCTAssertEqual(StreamBitrate.scaled(5_000_000, by: 0.01), 1_000_000)
+        // A cap already under the floor is never raised to it.
+        XCTAssertEqual(StreamBitrate.scaled(200_000, by: 0.5), 200_000)
+    }
+
+    func testACongestedLinkGetsAQuarterOfThePixelsUntilItRecovers() {
+        XCTAssertEqual(StreamBitrate.downscale(from: 1, at: 0.5), 1)
+        XCTAssertEqual(StreamBitrate.downscale(from: 1, at: 0.3), 2)
+        XCTAssertEqual(StreamBitrate.downscale(from: 2, at: 0.9), 2)
+        XCTAssertEqual(StreamBitrate.downscale(from: 2, at: 1), 1)
+    }
 }

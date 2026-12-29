@@ -83,6 +83,7 @@
     "src/state.ts",
     "src/touch-pacer.ts",
     "src/touch-remap.ts",
+    "src/viewer-ack-window.ts",
     "src/ui-request.ts",
     "src/ui-settings.ts",
     "src/client/simulator/orientation.ts",
