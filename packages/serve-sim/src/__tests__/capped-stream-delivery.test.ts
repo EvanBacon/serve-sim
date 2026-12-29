@@ -37,7 +37,7 @@ class FakeResponse extends EventEmitter {
   destroy(): this { this.destroyed = true; this.emit("close"); return this; }
 }
 
-type AvccCallback = (frame: { data: Uint8Array; width: number; height: number; isDescription: boolean; isKeyframe: boolean }) => Promise<void>;
+type AvccCallback = (frame: { data: Uint8Array; width: number; height: number; isDescription: boolean; isKeyframe: boolean }) => Promise<number | void>;
 
 function session(
   maxBitrate: number | null,
@@ -55,7 +55,7 @@ function session(
       setPreferredScreenSize: async () => {},
     },
     hid: {
-      touch: async () => {}, multiTouch: async () => {}, button: async () => {}, buttonHid: async () => {},
+      touch: async () => {}, multiTouch: async () => {}, touches: async () => {}, button: async () => {}, buttonHid: async () => {},
       key: async () => {}, scroll: async () => {}, digitalCrown: async () => {}, orientation: async () => false,
       memoryWarning: async () => {}, softwareKeyboard: async () => {}, caDebug: async () => false,
       hardwareKeyboard: async () => false, pose: async () => false, hinge: async () => false,
@@ -218,9 +218,9 @@ describe("DeviceSession AVCC seed", () => {
 
   test("capped: the seed still covers a slow encoder start", async () => {
     const { res, snapshots, close } = await openAvcc(5_000_000);
-    await sleep(100);
+    await sleep(500);
     expect(tags(res)).toEqual([]);
-    await sleep(250);
+    await sleep(600);
     expect(snapshots()).toBe(1);
     expect(tags(res)).toEqual([0x04]);
     close();

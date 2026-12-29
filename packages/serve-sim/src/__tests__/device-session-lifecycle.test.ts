@@ -221,7 +221,7 @@ describe("DeviceSession capture lifecycle", () => {
       height: number;
       isDescription: boolean;
       isKeyframe: boolean;
-    }) => Promise<void>> = [];
+    }) => Promise<number | void>> = [];
     const session = new DeviceSession("TEST-UDID", dependencies({
       subscribeAvcc: async (callback) => {
         callbacks.push(callback);
@@ -268,7 +268,7 @@ describe("DeviceSession capture lifecycle", () => {
       // The addon reuses one buffer per subscription and overwrites it for
       // the next frame as soon as the callback resolves.
       const nativeBuffer = new Uint8Array(64);
-      let onFrame!: (frame: { data: Uint8Array; width: number; height: number; isDescription: boolean; isKeyframe: boolean }) => Promise<void>;
+      let onFrame!: (frame: { data: Uint8Array; width: number; height: number; isDescription: boolean; isKeyframe: boolean }) => Promise<number | void>;
       const session = new DeviceSession("TEST-UDID", dependencies({
         subscribeMjpeg: async (callback) => { onFrame = callback as typeof onFrame; return () => {}; },
         subscribeAvcc: async (callback) => { onFrame = callback; return () => {}; },
@@ -307,7 +307,7 @@ describe("DeviceSession capture lifecycle", () => {
   }
 
   test("a viewer whose socket closes mid-write releases the native frame callback", async () => {
-    let onFrame!: (frame: { data: Uint8Array; width: number; height: number; isDescription: boolean; isKeyframe: boolean }) => Promise<void>;
+    let onFrame!: (frame: { data: Uint8Array; width: number; height: number; isDescription: boolean; isKeyframe: boolean }) => Promise<number | void>;
     const session = new DeviceSession("TEST-UDID", dependencies({
       subscribeAvcc: async (callback) => { onFrame = callback; return () => {}; },
     }));
@@ -1092,6 +1092,7 @@ function dependencies(
     hid: {
       touch: async () => {},
       multiTouch: async () => {},
+      touches: async () => {},
       button: async () => {},
       buttonHid: async () => {},
       key: async () => {},
