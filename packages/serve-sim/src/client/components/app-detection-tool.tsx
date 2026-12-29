@@ -207,7 +207,7 @@ function Row({
         {value}
         {action && (
           <div
-            className="absolute top-0 right-0 bottom-0 pl-7 flex items-center justify-end bg-[linear-gradient(to_right,var(--serve-sim-panel-transparent)_0%,var(--serve-sim-panel)_55%)] [transition:opacity_0.15s_ease,transform_0.15s_ease] opacity-0 translate-x-1 pointer-events-none group-hover:opacity-100 group-hover:translate-x-0 group-hover:pointer-events-auto"
+            className="absolute top-0 right-0 bottom-0 pl-7 flex pointer-coarse:hidden items-center justify-end bg-[linear-gradient(to_right,var(--serve-sim-panel-transparent)_0%,var(--serve-sim-panel)_55%)] [transition:opacity_0.15s_ease,transform_0.15s_ease] opacity-0 translate-x-1 pointer-events-none group-hover:opacity-100 group-hover:translate-x-0 group-hover:pointer-events-auto"
           >
             <button
               type="button"

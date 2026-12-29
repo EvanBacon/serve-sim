@@ -97,16 +97,17 @@ export function DeviceRow({
 
       <div
         data-testid="device-row-trailing-slot"
-        className="relative shrink-0 w-8 h-6 flex items-center justify-end"
+        className="relative shrink-0 w-8 h-6 pointer-coarse:w-auto pointer-coarse:h-auto flex items-center justify-end"
       >
         <span
-          className={`absolute right-0 text-[11px] font-mono tabular-nums [transition:opacity_0.12s] ${
+          className={`absolute right-0 pointer-coarse:static text-[11px] font-mono tabular-nums [transition:opacity_0.12s] ${
             active ? "text-ink-85" : "text-ink-40"
-          } ${canShutdown ? "group-hover:opacity-0 group-focus-within:opacity-0" : ""}`}
+          } ${canShutdown ? "pointer-fine:group-hover:opacity-0 pointer-fine:group-focus-within:opacity-0" : ""}`}
         >
           {version}
         </span>
 
+        {/* Touch has no hover to reveal this, so there it sits beside the version. */}
         {canShutdown && (
           <button
             type="button"
@@ -118,7 +119,7 @@ export function DeviceRow({
               onShutdown();
             }}
             disabled={shuttingDown}
-            className={`absolute right-0 top-1/2 -translate-y-1/2 grid place-items-center size-5 rounded-md opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [transition:opacity_0.12s,background_0.12s,color_0.12s] ${
+            className={`absolute right-0 top-1/2 -translate-y-1/2 pointer-coarse:static pointer-coarse:translate-y-0 pointer-coarse:-mr-2 grid place-items-center size-5 rounded-md opacity-0 pointer-coarse:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 [transition:opacity_0.12s,background_0.12s,color_0.12s] ${
               active ? "text-ink-80 hover:bg-ink/20" : "text-ink-70 hover:bg-ink/12 hover:text-ink"
             }`}
           >

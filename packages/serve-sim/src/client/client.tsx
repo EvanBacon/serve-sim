@@ -46,7 +46,7 @@ import { SimulatorResizeCornerHandle } from "./components/simulator-resize-corne
 import { toast } from "sonner";
 import { ServeSimToaster } from "./components/app-toasts";
 import { SimulatorResizeSizeBadge } from "./components/simulator-resize-size-badge";
-import { StreamStatusPill } from "./components/stream-status-pill";
+import { SimulatorStatusBadge } from "./components/simulator-status-badge";
 import { ToolsPanel } from "./components/tools-panel";
 import {
   CODEC_PREFERENCE_STORAGE_KEY,
@@ -65,6 +65,7 @@ import { useRecordingToast, useScreenshotToast } from "./hooks/use-screenshot-to
 import { useScreenRecording } from "./hooks/use-screen-recording";
 import { RecordToolbarButton } from "./components/record-toolbar-button";
 import {
+  PHONE_ACTIONS_ROW_CLASS,
   SIM_ACTIONS_BUTTONS_STYLE,
   SIM_ACTIONS_PILL_STYLE,
   SIM_ACTIONS_ROW_CLASS,
@@ -159,7 +160,8 @@ function App() {
   // simulator; narrow windows keep it collapsed so the device isn't squeezed.
   const [gridOpen, setGridOpen] = useState(() => {
     if (initialState?.panes) return initialState.panes.includes("devices");
-    if (typeof window === "undefined") return false;
+    // A phone in landscape is wide enough, but there the sidebar is an overlay.
+    if (typeof window === "undefined" || window.matchMedia(PHONE_QUERY).matches) return false;
     return window.innerWidth >= DEVICE_SIDEBAR_WIDTH + 520;
   });
   const phone = useMediaQuery(PHONE_QUERY);
@@ -460,7 +462,7 @@ function App() {
         ariaLabel="Resize simulators sidebar"
         side="left"
       />
-      <DeviceSidebarToggle open={gridOpen || (isStreaming && fullscreen.immersive)} onClick={() => setGridOpen(true)} />
+      <DeviceSidebarToggle phone={phone} open={gridOpen || (isStreaming && fullscreen.immersive)} onClick={() => setGridOpen(true)} />
     </>
   );
 }
@@ -659,8 +661,10 @@ function AppWithConfig({
   });
   // Wrap whenever chrome *could* be shown. Toggling hideChrome or rotating
   // only fades the bezel / turns the device — remounting DeviceKitChrome would
-  // tear down SimulatorView and flash "Connecting…".
-  const wrapChrome = !foldable && shouldWrapDeviceChrome({
+  // tear down SimulatorView and flash "Connecting…". A phone never shows it, and
+  // the chrome arrives after the stream, so wrapping there would only cost a
+  // reconnect on every load.
+  const wrapChrome = !foldable && !(phone && touchPointer) && shouldWrapDeviceChrome({
     hasChrome: !!activeChrome,
   });
   const chromeLayout = useChrome ? chromeLayoutCandidate : null;
@@ -876,7 +880,7 @@ function AppWithConfig({
   // smaller windows keep it closed so the device isn't squeezed on load.
   const [panelOpen, setPanelOpen] = useState(() => {
     if (initialState?.panes) return initialRightPane === "tools";
-    if (typeof window === "undefined") return false;
+    if (typeof window === "undefined" || phone) return false;
     const stored = Number(window.localStorage.getItem("serve-sim:tools-panel-width"));
     const panelWidth = Number.isFinite(stored) && stored > 0 ? stored : PANEL_WIDTH;
     return window.innerWidth >= panelWidth + 480;
@@ -1222,7 +1226,7 @@ function AppWithConfig({
           transition: rotationInFlight ? "none" : simulatorFrameLayoutTransition(simulatorResize),
         }}
       >
-        {!immersive && <SimulatorToolbar
+        {!immersive && <SimulatorStatusBadge
           exec={noHostShell}
           onRotate={rotateDevice}
           orientation={currentOrientation}
@@ -1230,32 +1234,11 @@ function AppWithConfig({
           deviceName={deviceName}
           deviceRuntime={deviceRuntime}
           streaming={streaming}
-          aria-label="Simulator status"
-          style={{
-            alignSelf: "center",
-            width: "auto",
-            minWidth: 0,
-            maxWidth: "100%",
-            flexWrap: "nowrap",
-            justifyContent: "center",
-            gap: 10,
-            padding: "6px 10px",
-            borderRadius: 18,
-          }}
-        >
-          <SimulatorToolbar.Title
-            onClick={() => setGridOpen((o) => !o)}
-            aria-label="Toggle simulators sidebar"
-            aria-pressed={gridOpen}
-            title="Simulators"
-            hideSubtitle
-            hideChevron
-            style={{
-              maxWidth: "min(230px, calc(100vw - 170px))",
-            }}
-          />
-          <StreamStatusPill streaming={streaming && inputReady} error={streamError} />
-        </SimulatorToolbar>}
+          live={streaming && inputReady}
+          error={streamError}
+          sidebarOpen={gridOpen}
+          onToggleSidebar={() => setGridOpen((o) => !o)}
+        />}
         <div
           ref={simContainerRef}
           className="relative max-h-full select-none"
@@ -1409,7 +1392,7 @@ function AppWithConfig({
             </>
           )}
         </div>
-        {!immersive && <div ref={simActionsRef} className={foldable && !phone ? "inline-flex items-center justify-center gap-2" : SIM_ACTIONS_ROW_CLASS}>
+        {!immersive && <div ref={simActionsRef} className={foldable && !phone ? "inline-flex items-center justify-center gap-2" : phone ? PHONE_ACTIONS_ROW_CLASS : SIM_ACTIONS_ROW_CLASS}>
           <SimulatorToolbar
             exec={noHostShell}
             onRotate={rotateDevice}
@@ -1531,7 +1514,7 @@ function AppWithConfig({
 
       {/* Right-edge rail: tools + WebKit DevTools. */}
       <div
-        className={`fixed top-3 right-3 pointer-coarse:top-0.5 pointer-coarse:right-1 flex flex-col gap-1 p-1 bg-panel-bg border border-ink/8 rounded-[10px] backdrop-blur-[12px] [-webkit-backdrop-filter:blur(12px)] [transition:opacity_0.18s_ease] z-40 ${phone ? "border-transparent! bg-transparent! backdrop-blur-none!" : ""} ${(panelOpen || devtoolsOpen || immersive || (phone && gridOpen)) ? "opacity-0 pointer-events-none" : "opacity-100 pointer-events-auto"}`}
+        className={`fixed ${phone ? "bottom-3 right-1" : "top-3 right-3 pointer-coarse:top-0.5 pointer-coarse:right-1"} flex flex-col gap-1 p-1 bg-panel-bg border border-ink/8 rounded-[10px] backdrop-blur-[12px] [-webkit-backdrop-filter:blur(12px)] [transition:opacity_0.18s_ease] z-40 ${phone ? "border-transparent! bg-transparent! backdrop-blur-none!" : ""} ${(panelOpen || devtoolsOpen || immersive || (phone && gridOpen)) ? "opacity-0 pointer-events-none" : "opacity-100 pointer-events-auto"}`}
       >
         <button
           onClick={() => {

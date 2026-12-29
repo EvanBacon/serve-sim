@@ -9,9 +9,14 @@ type Hid = DeviceSessionDependencies["hid"];
 function setup() {
   const touches: Array<[string, number]> = [];
   const pairs: string[] = [];
+  const contacts: Array<[down: boolean, ...fingers: Array<[id: number, x: number]>]> = [];
   const hid = {
     touch: async (type: string, x: number) => { touches.push([type, x]); return true; },
     multiTouch: async (type: string) => { pairs.push(type); return true; },
+    touches: async (fingers: Array<{ id: number; x: number }>, down: boolean) => {
+      contacts.push([down, ...fingers.map(({ id, x }): [number, number] => [id, x])]);
+      return true;
+    },
   } as unknown as Hid;
   const session = new DeviceSession("VIEWER-UDID", {
     capture: {
@@ -41,7 +46,7 @@ function setup() {
       drop: () => handlers.close!(Buffer.alloc(0)),
     };
   };
-  return { connect, touches, pairs };
+  return { connect, touches, pairs, contacts };
 }
 
 const wait = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -81,6 +86,39 @@ describe("viewer touch delivery", () => {
     await wait();
     expect(pairs).toEqual(["begin", "end"]);
     expect(touches.map(([type]) => type)).toEqual(["begin", "end"]);
+  });
+
+  test("fingers join and leave a gesture on their own", async () => {
+    const { connect, touches, contacts } = setup();
+    const ws = connect();
+    const pair = { x1: 0, y1: 0, x2: 0, y2: 0, t: 0 };
+    ws.send(0x03, { type: "begin", x: 0.4, y: 0.5, t: 0 });
+    ws.send(0x05, { type: "move", ...pair, touches: [{ id: 1, x: 0.4, y: 0.5 }, { id: 2, x: 0.6, y: 0.5 }] });
+    ws.send(0x05, { type: "end", ...pair, touches: [{ id: 2, x: 0.7, y: 0.5 }] });
+    ws.send(0x05, { type: "end", ...pair, touches: [] });
+    await wait();
+    expect(touches).toEqual([["begin", 0.4]]); // never lifted by the join
+    expect(contacts).toEqual([
+      [true, [1, 0.4], [2, 0.6]],
+      [true, [2, 0.7]],
+      [false, [2, 0.7]],
+    ]);
+    ws.drop();
+    await wait();
+    expect(contacts).toHaveLength(3);
+  });
+
+  test("a viewer that vanishes with one finger of a pinch still down has it lifted", async () => {
+    const { connect, contacts } = setup();
+    const ws = connect();
+    const pair = { x1: 0, y1: 0, x2: 0, y2: 0, t: 0 };
+    ws.send(0x03, { type: "begin", x: 0.4, y: 0.5, t: 0 });
+    ws.send(0x05, { type: "move", ...pair, touches: [{ id: 1, x: 0.4, y: 0.5 }, { id: 2, x: 0.6, y: 0.5 }] });
+    ws.send(0x05, { type: "end", ...pair, touches: [{ id: 2, x: 0.7, y: 0.5 }] });
+    await wait();
+    ws.drop();
+    await wait();
+    expect(contacts.at(-1)).toEqual([false, [2, 0.7]]);
   });
 
   test("CLI touches (no `t`) may still span connections", async () => {
