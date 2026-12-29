@@ -16,6 +16,10 @@ import type { CSSProperties } from "react";
 export const SIM_ACTIONS_ROW_CLASS =
   "inline-flex w-max max-w-[calc(100vw-16px)] shrink-0 items-center justify-center gap-2";
 
+/** On a phone the sidebar buttons share the row, one in each corner. */
+export const PHONE_ACTIONS_ROW_CLASS =
+  "inline-flex w-max max-w-[calc(100vw-120px)] shrink-0 items-center justify-center gap-2";
+
 /** Pill style for phones/tablets/watches (Duo keeps its own nowrap layout). */
 export const SIM_ACTIONS_PILL_STYLE: CSSProperties = {
   alignSelf: "center",

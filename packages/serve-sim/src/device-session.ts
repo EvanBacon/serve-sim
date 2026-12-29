@@ -36,6 +36,7 @@ import {
   duoHidHelperPath,
   homeButtonSessionRoute,
   type MjpegFrame,
+  type TouchFinger,
 } from "./native";
 import { deviceSupportsHomeIndicatorFlick } from "./devicekit-chrome";
 import { simulatorDeviceInfo } from "./device";
@@ -57,6 +58,7 @@ import { collectAxSnapshot } from "./ax";
 import { AxAgent, AxAgentError } from "./ax-agent";
 import { serveAxAgent, type AxAgentEndpoint } from "./ax-agent-http";
 import { TouchPacer } from "./touch-pacer";
+import { ViewerAckWindow } from "./viewer-ack-window";
 import { cliInputOrientation, displayTouchToRaw } from "./touch-remap";
 import {
   RECORDING_INDEX_CONTENT_TYPE,
@@ -112,6 +114,8 @@ export interface AvccMessageSocket {
    * from the socket's write callback, once the bytes reached the OS.
    */
   sendBinary(payload: Uint8Array, flushed?: () => void): void;
+  /** Messages from the viewer. */
+  onMessage(cb: (data: Buffer) => void): void;
   close(): void;
 }
 
@@ -136,6 +140,13 @@ export function splitAvccEnvelopes(data: Uint8Array): Uint8Array[] {
 // AVCC seed tag (StreamFormat.AVCCEnvelope.seedTag). description/keyframe/delta
 // envelopes are framed natively; only the on-connect JPEG seed is built here.
 const AVCC_SEED_TAG = 0x04;
+
+/**
+ * `/stream.avcc` viewer→server acknowledgement: `[0x01][count:u32-be]`, the
+ * number of messages handled since the socket opened. A viewer opens with a
+ * count of 0 to announce that it acknowledges (client/simulator/use-avcc-stream.ts).
+ */
+const AVCC_VIEWER_ACK_TAG = 0x01;
 
 // WS server→client screen-config push (ClientManager.wsMsgConfig).
 const WS_MSG_CONFIG = 0x82;
@@ -182,6 +193,16 @@ interface ViewerTouch {
   frame: Buffer;
   /** The same contact, lifted. */
   endFrame: Buffer;
+  /** Whether any finger is down after this frame. */
+  down: boolean;
+}
+
+/** The `touches` of a 0x05 frame, or undefined when absent or malformed. */
+function touchContacts(touches: unknown): TouchFinger[] | undefined {
+  if (!Array.isArray(touches)) return undefined;
+  const valid = touches.every((touch) =>
+    typeof touch === "object" && touch !== null && [touch.id, touch.x, touch.y].every(Number.isFinite));
+  return valid ? touches.map(({ id, x, y }) => ({ id, x, y })) : undefined;
 }
 
 /**
@@ -191,10 +212,17 @@ interface ViewerTouch {
 function parseViewerTouch(frame: Buffer): ViewerTouch | undefined {
   if ((frame[0] !== 0x03 && frame[0] !== 0x05) || !frame.includes('"t"', 1)) return undefined;
   try {
-    const { t, ...touch } = JSON.parse(frame.subarray(1).toString("utf8")) as { t?: unknown; type?: unknown; ack?: unknown };
+    const { t, ...touch } = JSON.parse(frame.subarray(1).toString("utf8")) as { t?: unknown; type?: unknown; ack?: unknown; touches?: unknown };
     if (typeof t !== "number" || !Number.isFinite(t) || typeof touch.type !== "string") return undefined;
     const encode = (body: object) => Buffer.concat([frame.subarray(0, 1), Buffer.from(JSON.stringify(body))]);
-    return { type: touch.type, t, frame: encode(touch), endFrame: encode({ ...withoutAck(touch), type: "end" }) };
+    const { touches } = touch;
+    return {
+      type: touch.type,
+      t,
+      frame: encode(touch),
+      endFrame: encode({ ...withoutAck(touch), type: "end", ...(touches ? { touches: [] } : {}) }),
+      down: Array.isArray(touches) ? touches.length > 0 : touch.type !== "end",
+    };
   } catch {
     return undefined;
   }
@@ -207,9 +235,11 @@ const MJPEG_TRAILER = Buffer.from("\r\n", "ascii");
 const MJPEG_IDLE_REPLAY_MS = 1_000;
 /**
  * Under a bitrate cap, how long a new AVCC viewer waits for H.264 before the
- * JPEG seed is sent. The forced first keyframe usually lands in 30–60 ms.
+ * JPEG seed is sent. The forced first keyframe usually lands in 30–60 ms, but
+ * a cold encoder can take over 250 ms, and a seed sent just before it (up to
+ * ~600 KB) holds it up for seconds on a slow link.
  */
-const AVCC_CAPPED_SEED_GRACE_MS = 250;
+const AVCC_CAPPED_SEED_GRACE_MS = 1_000;
 const TOUCH_TAP_MAX_DISTANCE = 0.004;
 
 type TouchGestureLog = {
@@ -396,7 +426,7 @@ function duoRendererErrorBody(error: DuoRendererError): { error: "duo_renderer_u
 /** Delivery-reporting sends resolve true only when the event reached the guest. */
 type ReportsDelivery<F> = F extends (...args: infer A) => Promise<boolean> ? (...args: A) => Promise<boolean | void> : never;
 type HidTransport = {
-  [K in "touch" | "multiTouch" | "button" | "buttonHid" | "key" | "scroll" | "digitalCrown"]: ReportsDelivery<NativeHid[K]>;
+  [K in "touch" | "multiTouch" | "touches" | "button" | "buttonHid" | "key" | "scroll" | "digitalCrown"]: ReportsDelivery<NativeHid[K]>;
 } & Pick<
   NativeHid,
   | "orientation"
@@ -525,6 +555,8 @@ export class DeviceSession {
   private readonly hidSockets = new Set<HidSocket>();
   /** The finger a browser viewer has down, and how to lift it. */
   private heldViewerTouch?: { ws: HidSocket; endFrame: Buffer };
+  /** Contacts the guest currently sees; the last lift needs their positions. */
+  private fingersDown: TouchFinger[] = [];
   private readonly duo: DuoPreview;
   private duoMonitor?: Pick<DuoStateMonitor, "close" | "refreshOrientation">;
   private followedCover?: boolean;
@@ -1019,11 +1051,8 @@ export class DeviceSession {
    * (seed, then the subscription's description/keyframe/deltas), one per
    * binary message. The upgrade is already authenticated and accepted;
    * `req` is the upgrade request, used to tell a local viewer from a remote one.
-   *
-   * TODO(viewer-ack backpressure): the socket write callback only proves the
-   * bytes reached the local kernel; a tunnel can still queue seconds of
-   * frames. A per-N-frames client ack (skip delta encodes while more than K
-   * are unacked) would bound end-to-end latency.
+   * The viewer's acknowledgements bound how far behind it can fall; see
+   * {@link ViewerAckWindow}.
    */
   attachAvccSocket(ws: AvccMessageSocket, req?: Pick<IncomingMessage, "socket" | "headers">): void {
     void this.serveAvccSocket(ws, req).catch((error) => {
@@ -1049,11 +1078,20 @@ export class DeviceSession {
     this.streamHealth.avcc.open++;
     let unsubscribe: Unsubscribe | null = null;
     let closed = false;
+    const acks = new ViewerAckWindow();
+    ws.onMessage((data) => {
+      if (data.length >= 5 && data[0] === AVCC_VIEWER_ACK_TAG) acks.ack(data.readUInt32BE(1));
+    });
+    const send = (payload: Uint8Array, flushed?: () => void) => {
+      acks.sent(payload.length);
+      ws.sendBinary(payload, flushed);
+    };
     const cleanup = () => {
       if (closed) return;
       closed = true;
       socket.off("close", cleanup);
       socket.off("error", cleanup);
+      acks.close();
       if (this.avccSockets.delete(ws)) this.streamHealth.avcc.open--;
       if (unsubscribe) this.runCleanup("stream unsubscribe", unsubscribe);
     };
@@ -1065,7 +1103,7 @@ export class DeviceSession {
     let markStreaming!: () => void;
     const h264Started = new Promise<void>((resolve) => { markStreaming = resolve; });
     void this.avccSeedUnlessStreaming(h264Started, this.viewerBitrateCap(req)).then((seed) => {
-      if (seed && !streaming && !closed && !isClosed()) ws.sendBinary(avccSeed(seed));
+      if (seed && !streaming && !closed && !isClosed()) send(avccSeed(seed));
     });
 
     const unsub = await this.capture.subscribeAvcc(async (frame) => {
@@ -1077,9 +1115,14 @@ export class DeviceSession {
       // Zero-copy: hold the native buffer until the last message's bytes
       // reach the OS (socket writes complete in order), or the socket closes.
       const delivered = await writeAndFlush(socket, (flushed) => {
-        envelopes.forEach((envelope, i) => ws.sendBinary(envelope, i === envelopes.length - 1 ? flushed : undefined));
+        envelopes.forEach((envelope, i) => send(envelope, i === envelopes.length - 1 ? flushed : undefined));
       });
       if (delivered) this.noteStreamFrame("avcc");
+      // The decoder config is useless without the keyframe right behind it.
+      if (frame.isDescription) return;
+      // Holding this callback makes capture skip to the newest frame.
+      await acks.ready();
+      return acks.scale;
     });
     if (closed) {
       this.runCleanup("stream unsubscribe", unsub);
@@ -1673,7 +1716,7 @@ export class DeviceSession {
       pacer.push(() => {
         // A finger still down here lost its lift to a dropped connection.
         if (touch.type === "begin") this.liftHeldViewerTouch();
-        this.heldViewerTouch = touch.type === "end" ? undefined : { ws, endFrame: touch.endFrame };
+        this.heldViewerTouch = !touch.down ? undefined : { ws, endFrame: touch.endFrame };
         this.receiveHidFrame(ws, touch.frame);
       }, touch);
     });
@@ -1752,6 +1795,8 @@ export class DeviceSession {
         if (refused !== null) return refused;
         const m = withoutAck(raw);
         this.recordTouchEvent(m);
+        // The single-touch message always drives finger 1.
+        this.fingersDown = m.type === "end" ? [] : [{ id: 1, x: m.x, y: m.y }];
         return this.hid.touch(m.type as "begin" | "move" | "end", m.x, m.y, W, H, m.edge ?? 0);
       }
       case 0x04: {
@@ -1778,11 +1823,19 @@ export class DeviceSession {
         return this.hid.button(m.button);
       }
       case 0x05: {
-        const m = json<{ type: string; x1: number; y1: number; x2: number; y2: number }>();
+        const m = json<{ type: string; x1: number; y1: number; x2: number; y2: number; touches?: unknown }>();
         if (!m) break;
+        const contacts = touchContacts(m.touches);
         const refused = this.inputRefusal(await this.legacyInputShadowed());
         if (refused !== null) return refused;
         this.recordHidEvent(tag, m);
+        if (contacts) {
+          const lifted = this.fingersDown;
+          this.fingersDown = contacts;
+          if (contacts.length > 0) return (await this.hid.touches(contacts, true, W, H)) !== false;
+          return lifted.length === 0 || (await this.hid.touches(lifted, false, W, H)) !== false;
+        }
+        this.fingersDown = m.type === "end" ? [] : [{ id: 1, x: m.x1, y: m.y1 }, { id: 2, x: m.x2, y: m.y2 }];
         return (await this.hid.multiTouch(m.type as "begin" | "move" | "end", m.x1, m.y1, m.x2, m.y2, W, H)) !== false;
       }
       case 0x06: {
