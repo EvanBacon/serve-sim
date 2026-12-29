@@ -94,6 +94,7 @@
   --serve-sim-panel-bg-transparent: rgba(24, 24, 24, 0);
   --serve-sim-panel-overlay: rgba(24, 24, 24, 0.65);
   --serve-sim-panel-deep: #111113;
+  --serve-sim-shimmer: rgba(255, 255, 255, 0.08);
   --serve-sim-icon: #8e8e93;
   --serve-sim-tint: #0a84ff;
   --serve-sim-accent: #a5b4fc;
@@ -140,6 +141,7 @@
   --serve-sim-panel-bg-transparent: rgba(246, 246, 248, 0);
   --serve-sim-panel-overlay: rgba(255, 255, 255, 0.78);
   --serve-sim-panel-deep: #f2f2f5;
+  --serve-sim-shimmer: rgba(255, 255, 255, 0.7);
   --serve-sim-icon: #6e6e73;
   --serve-sim-tint: #007aff;
   --serve-sim-accent: #4f46e5;
@@ -224,6 +226,27 @@ details.lem-section > summary:hover .lem-chevron {
 
 @keyframes grid-spin {
   to { transform: rotate(360deg); }
+}
+
+/* Screen placeholder until the first frame (simulator/stream-loader.tsx).
+   Opaque, so the picture below only shows as it fades. */
+.stream-shimmer {
+  overflow: hidden;
+  background: color-mix(in srgb, var(--serve-sim-ink) 7%, var(--serve-sim-page));
+}
+.stream-shimmer::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 25%, var(--serve-sim-shimmer) 50%, transparent 75%);
+  transform: translateX(-100%);
+  animation: stream-shimmer 1.6s ease-in-out infinite;
+}
+@keyframes stream-shimmer {
+  to { transform: translateX(100%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stream-shimmer::before { animation: none; }
 }
 
 @keyframes serve-sim-toast-indeterminate {
@@ -369,6 +392,19 @@ details.lem-section > summary:hover .lem-chevron {
   [data-simulator-toolbar] button:not([data-simulator-toolbar-title]) {
     min-width: 44px;
     min-height: 40px;
+  }
+  /* Sidebar controls get at least a 44pt target. Where a control should look
+     smaller than that, the visible part is a child element. */
+  aside :is(button, a, summary, input, [role="button"]),
+  [role="listbox"] > [role="option"] {
+    min-height: 44px;
+  }
+  aside :is(button, a, [role="button"]) {
+    min-width: 44px;
+  }
+  [role="listbox"] > [role="option"] {
+    padding-inline: 14px;
+    font-size: 15px;
   }
   /* Tooltips need hover; after a tap they would just linger. */
   [data-simulator-toolbar] [role="tooltip"] {
