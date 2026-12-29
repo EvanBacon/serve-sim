@@ -44,6 +44,7 @@ function hid(): DeviceSessionDependencies["hid"] {
   return {
     touch: async () => {},
     multiTouch: async () => {},
+    touches: async () => {},
     button: async () => {},
     buttonHid: async () => {},
     key: async () => {},

@@ -3,6 +3,7 @@ import { Window } from "happy-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { SimulatorView } from "../client/simulator/SimulatorView";
+import { STREAM_FADE_MS } from "../client/simulator/stream-loader";
 import { createStreamReadStats, type StreamReadStats } from "../client/utils/stream-stale-diagnostics";
 
 // Relay mode (the LAN / MJPEG-in-JS path of #103): when the 2 s staleness
@@ -133,5 +134,28 @@ describe("SimulatorView relay stale-stream warning", () => {
     expect(staleWarnings()).toHaveLength(1);
     await advance(3000);
     expect(staleWarnings()).toHaveLength(2);
+  });
+
+  test("shimmers until the first picture, fades out over it, and never returns for a stall", async () => {
+    const view = await renderRelay(createStreamReadStats());
+    const loader = () => container.querySelector<HTMLElement>('[data-testid="stream-loader"]');
+    const notice = () => container.querySelector('[role="status"]:not([data-testid])')?.textContent ?? null;
+    expect(loader()!.className).toBe("stream-shimmer");
+    expect(loader()!.style.opacity).toBe("1");
+    // Bytes alone are not a picture: the image still has to decode.
+    await view.frame();
+    expect(loader()!.style.opacity).toBe("1");
+    const image = [...container.querySelectorAll("img")].at(-1)!;
+    await act(async () => { image.dispatchEvent(new dom.Event("load") as unknown as Event); });
+    expect(loader()!.style.opacity).toBe("0");
+    expect(loader()!.style.transition).toContain("opacity");
+    expect(loader()!.style.pointerEvents).toBe("none");
+    await advance(STREAM_FADE_MS);
+    expect(loader()).toBeNull();
+    await advance(4000);
+    expect(loader()).toBeNull();
+    expect(notice()).toBe("Reconnecting…");
+    await view.frame();
+    expect(notice()).toBeNull();
   });
 });
