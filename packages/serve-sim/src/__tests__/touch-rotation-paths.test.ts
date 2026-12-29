@@ -192,6 +192,7 @@ function serverHarness(opts: { screen: { width: number; height: number }; foldab
     hid: {
       touch: async (type, x, y, w, h, edge) => { touches.push({ type, x, y, w, h, edge }); return true; },
       multiTouch: async () => true,
+      touches: async () => true,
       button: async () => true,
       buttonHid: async () => true,
       key: async () => {},
