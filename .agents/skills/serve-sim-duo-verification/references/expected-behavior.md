@@ -45,6 +45,7 @@ Use [verification.md](verification.md) for historical validation; its earlier
   buttons or the Alt slider; two-finger screen input remains available to apps.
 - [ ] A finger that joins or leaves a touch does not lift the others: fingers
   landing one after the other are one pinch in the guest, not a tap and a pinch.
+- [ ] After a pinch whose first finger lifts first, the next pinch still zooms.
 - [ ] While the Duo is shut down, touch, buttons, pose, hinge, and rotate
   report failure instead of acking. After the same Duo boots again under a
   server that stayed up, touch and pose work again without a restart: the

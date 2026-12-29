@@ -61,6 +61,8 @@ actor H264Encoder {
         guard let session else {
             throw Errors.couldNotCreateSession
         }
+        // The viewer may have missed the decoder config along with the last keyframe.
+        if forceKeyframe { emittedDescription = false }
 
         frameCount += 1
         let pts = CMTime(value: frameCount, timescale: fps)

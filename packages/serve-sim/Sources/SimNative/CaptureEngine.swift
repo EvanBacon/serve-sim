@@ -290,9 +290,10 @@ actor CaptureEngine {
     }
 
     /// `onFrame` returns the fraction (0...1] of the full bitrate this viewer's
-    /// link can take, or nil to leave it alone.
+    /// link can take, or nil to leave it alone. It throws when the frame was not
+    /// delivered.
     func addAVCCConsumer(
-        onFrame: sending @escaping (Dimensions, Data, Int32) async -> Double?
+        onFrame: sending @escaping (Dimensions, Data, Int32) async throws -> Double?
     ) -> (@Sendable () async -> Void) {
         let encoder = AVCCEncoder(diagnostics: encoderDiagnostics, maxBitrate: maxBitrate)
         return addConsumer(encoder: encoder) { [weak self, weak encoder] encoded in
@@ -300,29 +301,33 @@ actor CaptureEngine {
             let flagKeyframe: Int32 = 1 << 1
 
             guard let self, let encoded else { return }
-            if let description = encoded.description {
-                _ = await onFrame(
-                    screenSize,
-                    AVCCEnvelope.description(avcc: description),
-                    flagDescription,
-                )
+            do {
+                if let description = encoded.description {
+                    _ = try await onFrame(
+                        screenSize,
+                        AVCCEnvelope.description(avcc: description),
+                        flagDescription,
+                    )
+                }
+                let bitrateScale: Double?
+                switch encoded.kind {
+                case .keyframe:
+                    bitrateScale = try await onFrame(
+                        screenSize,
+                        AVCCEnvelope.keyframe(avcc: encoded.avcc),
+                        flagKeyframe,
+                    )
+                case .delta:
+                    bitrateScale = try await onFrame(
+                        screenSize,
+                        AVCCEnvelope.delta(avcc: encoded.avcc),
+                        0,
+                    )
+                }
+                if let bitrateScale { await encoder?.setBitrateScale(bitrateScale) }
+            } catch {
+                await encoder?.requestKeyframe()
             }
-            let bitrateScale: Double?
-            switch encoded.kind {
-            case .keyframe:
-                bitrateScale = await onFrame(
-                    screenSize,
-                    AVCCEnvelope.keyframe(avcc: encoded.avcc),
-                    flagKeyframe,
-                )
-            case .delta:
-                bitrateScale = await onFrame(
-                    screenSize,
-                    AVCCEnvelope.delta(avcc: encoded.avcc),
-                    0,
-                )
-            }
-            if let bitrateScale { await encoder?.setBitrateScale(bitrateScale) }
         }
     }
 
@@ -446,13 +451,22 @@ actor AVCCEncoder: FrameEncoder {
 
     func encode(_ frame: Frame) async throws -> H264Encoder.Encoded? {
         // TODO: cancel after timeout using TaskGroup
-        let result = try await h264Encoder.encode(
-            frame.pixelBuffer,
-            forceKeyframe: forceKeyframe,
-        )
-        if result != nil { forceKeyframe = false }
-        return result
+        do {
+            let result = try await h264Encoder.encode(
+                frame.pixelBuffer,
+                forceKeyframe: forceKeyframe,
+            )
+            if result != nil { forceKeyframe = false }
+            return result
+        } catch {
+            requestKeyframe()
+            throw error
+        }
     }
+
+    /// Restart the reference chain with the next frame. Later deltas may build on
+    /// a frame the viewer never got, and no periodic keyframe would repair that.
+    func requestKeyframe() { forceKeyframe = true }
 
     func setBitrateScale(_ scale: Double) async {
         await h264Encoder.setBitrateScale(scale)

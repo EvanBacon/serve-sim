@@ -192,9 +192,9 @@ private func u32(_ v: Int) -> UInt32 {
             }
         case codecAVCC:
             unsubscribe = await engine.addAVCCConsumer { [self] dimensions, data, flags in
-                return try? await queue.run {
+                return try await queue.run {
                     let array = try buffer.setData(data)
-                    return try? await onFrame.call([
+                    return try await onFrame.call([
                         array,
                         Int(dimensions.width), Int(dimensions.height),
                         Int(flags),
