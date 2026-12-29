@@ -54,6 +54,14 @@ private func u32(_ v: Int) -> UInt32 {
                                              screenWidth: w, screenHeight: h)
     }
 
+    /// Per-finger multi-touch; see `IndigoFingerMessage.fingers(from:)` for the layout of `values`.
+    @NodeMethod func touches(_ values: NodeArray, _ down: Bool, _ w: Int, _ h: Int) async throws -> Bool {
+        let values = try (0..<values.count()).map { try values[$0].as(Double.self) ?? .nan }
+        guard let fingers = IndigoFingerMessage.fingers(from: values) else { return false }
+        try await setupTask.value
+        return await injector.sendTouches(fingers, down: down, screenWidth: w, screenHeight: h)
+    }
+
     @NodeMethod func button(_ button: String) async throws -> Bool {
         try await setupTask.value
         return await injector.sendButton(button: button, deviceUDID: udid)
@@ -184,13 +192,13 @@ private func u32(_ v: Int) -> UInt32 {
             }
         case codecAVCC:
             unsubscribe = await engine.addAVCCConsumer { [self] dimensions, data, flags in
-                try? await queue.run {
+                return try? await queue.run {
                     let array = try buffer.setData(data)
-                    _ = try? await onFrame.call([
+                    return try? await onFrame.call([
                         array,
                         Int(dimensions.width), Int(dimensions.height),
                         Int(flags),
-                    ]).as(NodePromise.self)?.value
+                    ]).as(NodePromise.self)?.value.as(Double.self)
                 }
             }
         case codecSize:
