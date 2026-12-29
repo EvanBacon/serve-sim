@@ -60,6 +60,7 @@ import { createUiRequestHandler } from "./ui-request";
 import type { PreviewInitialState } from "./preview-initial-state";
 import { resolveDeviceSet, sameDeviceSet, simctlArguments, simctlBootStatusArguments } from "./simctl";
 import { authBootstrapPage } from "./auth-bootstrap";
+import { IMMUTABLE_ASSET_CACHE_CONTROL, sendStatic, splitPreviewHtml, warmPreviewAssets, type PreviewPage } from "./preview-assets";
 import {
   AUTH_COOKIE,
   AUTH_EXCHANGE_HEADER,
@@ -1093,7 +1094,7 @@ export function acceptAvccWebSocket(
   session: Pick<DeviceSession, "attachAvccSocket">,
 ): void {
   if (!writeWebSocketAccept(req, socket)) return; // bad request handled
-  session.attachAvccSocket(rawAvccSocket(socket, head));
+  session.attachAvccSocket(rawAvccSocket(socket, head), req);
 }
 
 /** Upgrade an in-process HID `/ws` socket onto a DeviceSession. Returns false when no session can serve it. */
@@ -1665,6 +1666,17 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
   // page would 401. State-changing routes and upgrades still require a
   // same-origin Origin.
   const pagePath = (pathname: string) => pathname === base || pathname === base + "/";
+  // The client bundle, stylesheet and favicon are served from content-hashed
+  // URLs (cached as immutable, brotli/gzip) instead of inline in the
+  // per-request page. Compression starts now so the first load doesn't wait.
+  const assetPrefix = `${base}/assets/`;
+  let previewPageCache: PreviewPage | null = null;
+  const previewPage = (): PreviewPage => (previewPageCache ??= splitPreviewHtml(loadHtml(), assetPrefix));
+  try {
+    warmPreviewAssets(previewPage());
+  } catch {
+    // No embedded page (e.g. a test harness that never defines it).
+  }
   const exchangePath = `${base}/auth`;
   const bootstrap = authBootstrapPage(exchangePath);
   // Failed exchanges per peer address in the current window. Comparisons are
@@ -1849,6 +1861,20 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
       }
     }
 
+    if (pathname.startsWith(assetPrefix) && ownsPath(pathname)) {
+      const asset = previewPage().assets.get(pathname.slice(assetPrefix.length));
+      const method = (req.method ?? "GET").toUpperCase();
+      if (asset && (method === "GET" || method === "HEAD")) {
+        await sendStatic(req, res, {
+          body: asset.body,
+          contentType: asset.contentType,
+          cacheControl: IMMUTABLE_ASSET_CACHE_CONTROL,
+          asset,
+        });
+        return;
+      }
+    }
+
     const helperTarget = helperProxyTarget(rawUrl, helperPrefix);
     if (helperTarget && ownsPath(pathname)) {
       const device = helperTarget.device ?? selectedDevice;
@@ -1913,7 +1939,7 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
     if (url === base || url === base + "/") {
       const states = await readServeSimStates();
       const state = selectServeSimState(states, selectedDevice);
-      let html = loadHtml();
+      let html = previewPage().shell;
 
       if (!state) {
         // Empty state: inject a minimal config with just the basePath (and
@@ -1946,11 +1972,11 @@ export function simMiddleware(options?: SimMiddlewareOptions): SimMiddleware {
         html = html.replace("<!--__SIM_PREVIEW_CONFIG__-->", configScript);
       }
 
-      res.writeHead(200, {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store",
+      await sendStatic(req, res, {
+        body: Buffer.from(html, "utf8"),
+        contentType: "text/html; charset=utf-8",
+        cacheControl: "no-store",
       });
-      res.end(html);
       return;
     }
 

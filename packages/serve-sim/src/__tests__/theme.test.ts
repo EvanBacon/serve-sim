@@ -177,7 +177,7 @@ describe("preview HTML shells", () => {
     test(`${file.replace("../../", "")} inlines the theme boot script before the CSS`, () => {
       const source = readFileSync(join(import.meta.dir, file), "utf8");
       const bootIndex = source.indexOf("${themeBootScript()}");
-      const cssIndex = source.indexOf("<style>${tailwindCss}</style>");
+      const cssIndex = source.indexOf("${tailwindCss}</style>");
       expect(bootIndex).toBeGreaterThan(-1);
       expect(cssIndex).toBeGreaterThan(-1);
       expect(bootIndex).toBeLessThan(cssIndex);
