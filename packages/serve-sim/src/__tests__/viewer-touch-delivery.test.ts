@@ -9,9 +9,16 @@ type Hid = DeviceSessionDependencies["hid"];
 function setup() {
   const touches: Array<[string, number]> = [];
   const pairs: string[] = [];
+  const contacts: Array<[down: boolean, ...fingers: Array<[id: number, x: number]>]> = [];
+  /** Whether the guest gets a multi-touch frame. */
+  const delivery = { touches: (_down: boolean) => true };
   const hid = {
     touch: async (type: string, x: number) => { touches.push([type, x]); return true; },
     multiTouch: async (type: string) => { pairs.push(type); return true; },
+    touches: async (fingers: Array<{ id: number; x: number }>, down: boolean) => {
+      contacts.push([down, ...fingers.map(({ id, x }): [number, number] => [id, x])]);
+      return delivery.touches(down);
+    },
   } as unknown as Hid;
   const session = new DeviceSession("VIEWER-UDID", {
     capture: {
@@ -41,7 +48,7 @@ function setup() {
       drop: () => handlers.close!(Buffer.alloc(0)),
     };
   };
-  return { connect, touches, pairs };
+  return { connect, touches, pairs, contacts, delivery };
 }
 
 const wait = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -81,6 +88,106 @@ describe("viewer touch delivery", () => {
     await wait();
     expect(pairs).toEqual(["begin", "end"]);
     expect(touches.map(([type]) => type)).toEqual(["begin", "end"]);
+  });
+
+  test("fingers join and leave a gesture on their own", async () => {
+    const { connect, touches, contacts } = setup();
+    const ws = connect();
+    const pair = { x1: 0, y1: 0, x2: 0, y2: 0, t: 0 };
+    ws.send(0x03, { type: "begin", x: 0.4, y: 0.5, t: 0 });
+    ws.send(0x05, { type: "move", ...pair, touches: [{ id: 1, x: 0.4, y: 0.5 }, { id: 2, x: 0.6, y: 0.5 }] });
+    ws.send(0x05, { type: "end", ...pair, touches: [{ id: 2, x: 0.7, y: 0.5 }] });
+    ws.send(0x05, { type: "end", ...pair, touches: [] });
+    await wait();
+    expect(touches).toEqual([["begin", 0.4]]); // never lifted by the join
+    expect(contacts).toEqual([
+      [true, [1, 0.4], [2, 0.6]],
+      [true, [2, 0.7]],
+      // Finger 1 left first, but unless the last lift names it too the guest
+      // keeps it, and the next pinch is a pan.
+      [false, [2, 0.7], [1, 0.4]],
+    ]);
+    ws.drop();
+    await wait();
+    expect(contacts).toHaveLength(3);
+  });
+
+  test("a viewer that vanishes with one finger of a pinch still down has it lifted", async () => {
+    const { connect, contacts } = setup();
+    const ws = connect();
+    const pair = { x1: 0, y1: 0, x2: 0, y2: 0, t: 0 };
+    ws.send(0x03, { type: "begin", x: 0.4, y: 0.5, t: 0 });
+    ws.send(0x05, { type: "move", ...pair, touches: [{ id: 1, x: 0.4, y: 0.5 }, { id: 2, x: 0.6, y: 0.5 }] });
+    ws.send(0x05, { type: "end", ...pair, touches: [{ id: 2, x: 0.7, y: 0.5 }] });
+    await wait();
+    ws.drop();
+    await wait();
+    expect(contacts.at(-1)).toEqual([false, [2, 0.7], [1, 0.4]]);
+  });
+
+  const pair = { x1: 0, y1: 0, x2: 0, y2: 0 };
+  const one = { id: 1, x: 0.4, y: 0.5 };
+  const two = { id: 2, x: 0.6, y: 0.5 };
+  const acks = (sent: Buffer[]) => sent
+    .filter((frame) => frame[0] === 0x84)
+    .map((frame) => (JSON.parse(frame.subarray(1).toString()) as { ok: boolean }).ok);
+
+  test("a failed lift is not forgotten: trying again reaches the guest", async () => {
+    const { connect, contacts, touches, delivery } = setup();
+    const ws = connect();
+    ws.send(0x05, { type: "move", ...pair, touches: [one, two], ack: 1 });
+    await wait();
+    delivery.touches = () => false;
+    ws.send(0x05, { type: "end", ...pair, touches: [], ack: 2 });
+    await wait();
+    // The first finger is also lifted on its own, with the plain touch message.
+    expect(touches).toEqual([["end", 0.4]]);
+    delivery.touches = () => true;
+    ws.send(0x05, { type: "end", ...pair, touches: [], ack: 3 });
+    await wait();
+    expect(contacts.at(-1)).toEqual([false, [1, 0.4], [2, 0.6]]);
+  });
+
+  test("a finger is released even when multi-touch frames never reach the guest", async () => {
+    const { connect, touches, contacts, delivery } = setup();
+    delivery.touches = () => false;
+    const ws = connect();
+    ws.send(0x03, { type: "begin", x: 0.4, y: 0.5, t: 0 });
+    await wait();
+    ws.send(0x05, { type: "move", ...pair, t: 0, touches: [one, two] });
+    await wait();
+    ws.send(0x05, { type: "end", ...pair, t: 0, touches: [] });
+    await wait();
+    // Finger 1, which the guest really holds, comes first.
+    expect(contacts.at(-1)).toEqual([false, [1, 0.4], [2, 0.6]]);
+    expect(touches).toEqual([["begin", 0.4], ["end", 0.4]]);
+  });
+
+  test("a late release never ends a touch that began after it", async () => {
+    const { connect, touches, delivery } = setup();
+    const ws = connect();
+    ws.send(0x05, { type: "move", ...pair, touches: [one, two] });
+    await wait();
+    delivery.touches = () => false;
+    ws.send(0x05, { type: "end", ...pair, touches: [] });
+    ws.send(0x03, { type: "begin", x: 0.8, y: 0.5 });
+    await wait();
+    expect(touches).toEqual([["begin", 0.8]]);
+  });
+
+  test("contacts the digitizer cannot hold are refused and leave the others tracked", async () => {
+    const { connect, contacts, pairs } = setup();
+    const ws = connect();
+    ws.send(0x05, { type: "move", ...pair, touches: [one] });
+    const six = [1, 2, 3, 4, 5, 5].map((id) => ({ ...one, id }));
+    const bad = [[{ ...one, id: 6 }], [{ ...one, id: 0 }], [{ ...one, id: 1.5 }], [one, one], six, [null], "x"];
+    bad.forEach((touches, i) => ws.send(0x05, { type: "move", ...pair, touches, ack: i + 1 }));
+    await wait();
+    expect(acks(ws.sent)).toEqual(bad.map(() => false));
+    ws.send(0x05, { type: "end", ...pair, touches: [] });
+    await wait();
+    expect(contacts).toEqual([[true, [1, 0.4]], [false, [1, 0.4]]]);
+    expect(pairs).toEqual([]);
   });
 
   test("CLI touches (no `t`) may still span connections", async () => {

@@ -13,6 +13,7 @@ export function Select({
   disabled,
   onChange,
   className,
+  valueClassName = "",
 }: {
   label: string;
   value: string;
@@ -20,6 +21,8 @@ export function Select({
   disabled?: boolean;
   onChange: (next: string) => void;
   className?: string;
+  /** Styles the value alone, for a trigger that looks smaller than its touch target. */
+  valueClassName?: string;
 }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -117,7 +120,7 @@ export function Select({
         onClick={() => setOpen((o) => !o)}
         className={`text-left font-[inherit] cursor-pointer disabled:cursor-default ${className ?? ""}`}
       >
-        <span className="block truncate">{selected?.label ?? value}</span>
+        <span className={`block truncate ${valueClassName}`}>{selected?.label ?? value}</span>
       </button>
       {open &&
         pos &&

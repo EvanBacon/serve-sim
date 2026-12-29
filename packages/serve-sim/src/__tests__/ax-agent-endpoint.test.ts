@@ -67,6 +67,7 @@ function fakeDeps(screens: { current: RawAxeNode[] }, touches: Touch[], contentF
         if (type === "end" && screens.current === HOME) screens.current = GENERAL;
       },
       multiTouch: async () => {},
+      touches: async () => {},
       button: async () => {},
       buttonHid: async () => {},
       key: async () => {},

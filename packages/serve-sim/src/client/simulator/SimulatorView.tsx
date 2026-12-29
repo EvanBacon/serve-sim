@@ -21,9 +21,11 @@ import {
   resolveScreenConfigUpdate,
   type ScreenConfigSource,
 } from "./screen-config-state.js";
+import { StreamLoader } from "./stream-loader.js";
 import { useAvccStream } from "./use-avcc-stream.js";
 import { isAvccSupported } from "../avcc-codec.js";
 import { inkFill, inkText } from "../utils/theme.js";
+import { MAX_CONTACTS, TouchContacts, type ContactPoint, type MultiTouch, type SingleTouch } from "../utils/touch-contacts.js";
 import { createStaleEpisode, createStreamReadStats, noteStreamFrame, streamStaleReport, type StreamReadStats } from "../utils/stream-stale-diagnostics.js";
 
 // Custom round cursor matching the finger dot indicator
@@ -52,9 +54,9 @@ export interface SimulatorViewProps {
   /** Called when the home button is pressed. If not provided, sends via WebSocket. */
   onHomePress?: () => void;
   /** Relay mode: callback for touch events (bypasses direct WS) */
-  onStreamTouch?: (data: { type: "begin" | "move" | "end"; x: number; y: number; edge?: number; t?: number }) => void;
+  onStreamTouch?: (data: SingleTouch) => void;
   /** Relay mode: callback for multi-touch events */
-  onStreamMultiTouch?: (data: { type: "begin" | "move" | "end"; x1: number; y1: number; x2: number; y2: number; t?: number }) => void;
+  onStreamMultiTouch?: (data: MultiTouch) => void;
   /** Relay mode: callback for button events */
   onStreamButton?: (button: string) => void;
   /** Relay mode: callback for Digital Crown rotation events */
@@ -101,17 +103,9 @@ export interface SimulatorViewProps {
   onAvccError?: () => void;
 }
 
-type TouchPair = { x1: number; y1: number; x2: number; y2: number };
-
 /** A finger's position as a fraction of the rendered screen. */
-function touchPoint(touch: { clientX: number; clientY: number }, rect: DOMRect): { x: number; y: number } {
+function touchPoint(touch: { clientX: number; clientY: number }, rect: DOMRect): ContactPoint {
   return { x: (touch.clientX - rect.left) / rect.width, y: (touch.clientY - rect.top) / rect.height };
-}
-
-function touchPair(touches: ArrayLike<{ clientX: number; clientY: number }>, rect: DOMRect): TouchPair {
-  const a = touchPoint(touches[0]!, rect);
-  const b = touchPoint(touches[1]!, rect);
-  return { x1: a.x, y1: a.y, x2: b.x, y2: b.y };
 }
 
 const STREAM_STALL_ERROR = "Stream is not producing frames. The simulator may have stopped — try reconnecting.";
@@ -163,6 +157,11 @@ export function SimulatorView({
   const wsRef = useRef<WebSocket | null>(null);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The stream whose picture is on screen. It stays up through stalls,
+  // reconnects and a codec change; covering it would turn each into a blackout.
+  const [pictureUrl, setPictureUrl] = useState<string | null>(null);
+  const hasPicture = pictureUrl === url;
+  const [avccPictureUrl, setAvccPictureUrl] = useState<string | null>(null);
   const [screenSize, setScreenSize] = useState<StreamConfig | null>(null);
   const screenSizeRef = useRef<StreamConfig | null>(null);
   const onScreenConfigChangeRef = useRef(onScreenConfigChange);
@@ -327,7 +326,9 @@ export function SimulatorView({
     staleEpisodeRef.current.frame();
     setConnected(true);
     setError(null);
-  }, []);
+    setPictureUrl(url);
+    setAvccPictureUrl(url);
+  }, [url]);
   const onAvccFrame = useCallback(() => {
     frameCountRef.current++;
     lastFrameAtRef.current = Date.now();
@@ -354,14 +355,7 @@ export function SimulatorView({
   });
 
   const sendTouch = useCallback(
-    (touch: {
-      type: "begin" | "move" | "end";
-      x: number;
-      y: number;
-      edge?: number;
-      /** Event time in ms, so the server can restore the gesture's pace. */
-      t?: number;
-    }) => {
+    (touch: SingleTouch) => {
       const orientation = streamDisplayGeometry(screenSizeRef.current).inputOrientation;
       const point = rawPointForDisplayPoint(orientation, touch.x, touch.y);
       const edge =
@@ -444,14 +438,7 @@ export function SimulatorView({
   );
 
   const sendMultiTouch = useCallback(
-    (touch: {
-      type: "begin" | "move" | "end";
-      x1: number;
-      y1: number;
-      x2: number;
-      y2: number;
-      t?: number;
-    }) => {
+    (touch: MultiTouch) => {
       const orientation = streamDisplayGeometry(screenSizeRef.current).inputOrientation;
       const p1 = rawPointForDisplayPoint(orientation, touch.x1, touch.y1);
       const p2 = rawPointForDisplayPoint(orientation, touch.x2, touch.y2);
@@ -461,6 +448,9 @@ export function SimulatorView({
         y1: p1.y,
         x2: p2.x,
         y2: p2.y,
+        ...(touch.touches && {
+          touches: touch.touches.map(({ id, x, y }) => ({ id, ...rawPointForDisplayPoint(orientation, x, y) })),
+        }),
         ...(touch.t === undefined ? {} : { t: touch.t }),
       };
 
@@ -669,16 +659,11 @@ export function SimulatorView({
   // handles the interactive home indicator animation natively.
   const edgeGestureRef = useRef(false);
 
-  // Multi-touch state (mouse Alt+click and real touch)
+  // Two-finger gestures made with the mouse (Alt+drag)
   const multiTouchActiveRef = useRef(false);
   const multiTouchShiftRef = useRef(false);
   // For pan mode: the fixed offset from finger1 to finger2
   const panOffsetRef = useRef({ dx: 0, dy: 0 });
-  // Track whether real multi-touch (2+ fingers) is active
-  const realMultiTouchRef = useRef(false);
-  // The real finger(s) currently down, so a lift can always be sent.
-  const singleTouchRef = useRef<{ x: number; y: number; edge?: number } | null>(null);
-  const lastPairRef = useRef<TouchPair | null>(null);
   const [altHeld, setAltHeld] = useState(false);
   const lastMousePosRef = useRef({ x: 0.5, y: 0.5 });
   const [fingerIndicators, setFingerIndicators] = useState<{
@@ -724,62 +709,69 @@ export function SimulatorView({
     }
   }, [altHeld]);
 
-  // Single-touch indicator: rendered via ref + direct DOM manipulation for perf
-  const touchIndicatorRef = useRef<HTMLDivElement | null>(null);
+  // One dot per finger, moved through the DOM: re-rendering for every touch
+  // move would compete with the video for the main thread.
+  const indicatorRefs = useRef<Array<HTMLDivElement | null>>([]);
   const touchActiveRef = useRef(false);
   const rafIdRef = useRef<number>(0);
 
-  const showTouchIndicator = useCallback((x: number, y: number) => {
-    touchActiveRef.current = true;
-    const el = touchIndicatorRef.current;
-    if (el) {
-      cancelAnimationFrame(rafIdRef.current);
-      rafIdRef.current = requestAnimationFrame(() => {
-        el.style.left = `${x * 100}%`;
-        el.style.top = `${y * 100}%`;
-        el.style.display = "block";
-      });
-    }
+  const showTouchIndicators = useCallback((points: ContactPoint[]) => {
+    touchActiveRef.current = points.length > 0;
+    cancelAnimationFrame(rafIdRef.current);
+    const update = () => indicatorRefs.current.forEach((el, i) => {
+      if (!el) return;
+      const point = points[i];
+      el.style.display = point ? "block" : "none";
+      if (!point) return;
+      el.style.left = `${point.x * 100}%`;
+      el.style.top = `${point.y * 100}%`;
+    });
+    if (points.length === 0) update();
+    else rafIdRef.current = requestAnimationFrame(update);
   }, []);
 
-  const moveTouchIndicator = useCallback((x: number, y: number) => {
-    if (!touchActiveRef.current) return;
-    const el = touchIndicatorRef.current;
-    if (el) {
-      cancelAnimationFrame(rafIdRef.current);
-      rafIdRef.current = requestAnimationFrame(() => {
-        el.style.left = `${x * 100}%`;
-        el.style.top = `${y * 100}%`;
-      });
-    }
-  }, []);
+  // Real fingers. The tracker outlives re-renders, so a gesture in progress
+  // survives a changed callback.
+  const touchSenders = useRef({ single: sendTouch, multi: sendMultiTouch });
+  touchSenders.current = { single: sendTouch, multi: sendMultiTouch };
+  useEffect(() => {
+    const el = inputLayerRef.current;
+    if (!el) return;
+    const contacts = new TouchContacts({
+      single: (touch) => touchSenders.current.single(touch),
+      multi: (touch) => touchSenders.current.multi(touch),
+    });
+    const positions = (touches: TouchList, rect: DOMRect) =>
+      Array.from(touches, (touch) => [touch.identifier, touchPoint(touch, rect)] as const);
 
-  const hideTouchIndicator = useCallback(() => {
-    touchActiveRef.current = false;
-    const el = touchIndicatorRef.current;
-    if (el) {
-      cancelAnimationFrame(rafIdRef.current);
-      el.style.display = "none";
-    }
-  }, []);
-
-  const liftSingleTouch = useCallback((t: number) => {
-    const last = singleTouchRef.current;
-    if (!last) return;
-    singleTouchRef.current = null;
-    hideTouchIndicator();
-    sendTouch({ type: "end", ...last, t });
-  }, [hideTouchIndicator, sendTouch]);
-
-  const liftTouchPair = useCallback((t: number) => {
-    const last = lastPairRef.current;
-    if (!last) return;
-    lastPairRef.current = null;
-    realMultiTouchRef.current = false;
-    multiTouchActiveRef.current = false;
-    setFingerIndicators(null);
-    sendMultiTouch({ type: "end", ...last, t });
-  }, [sendMultiTouch]);
+    const onTouch = (e: TouchEvent) => {
+      if (e.cancelable) e.preventDefault();
+      const rect = getInputRect();
+      if (rect) {
+        if (e.type === "touchmove") contacts.move(positions(e.changedTouches, rect), e.timeStamp);
+        // A lift that never arrived must not leave a finger down.
+        contacts.liftOthers(Array.from(e.touches, (touch) => touch.identifier), e.timeStamp);
+        if (e.type === "touchstart") {
+          for (const [key, point] of positions(e.changedTouches, rect)) {
+            // Only a lone finger can swipe home.
+            const edge = contacts.points.length === 0 ? homeIndicatorEdge(point.y) : undefined;
+            contacts.press(key, edge === undefined ? point : { ...point, edge }, e.timeStamp);
+          }
+        }
+      }
+      showTouchIndicators(contacts.points);
+    };
+    // Attached here because React registers touchstart and touchmove as passive,
+    // which leaves the browser free to start its own gesture.
+    // `touchcancel`: the browser took the touch over (system gesture, alert,
+    // rotation) and no touchend follows.
+    const types = ["touchstart", "touchmove", "touchend", "touchcancel"] as const;
+    for (const type of types) el.addEventListener(type, onTouch, { passive: false });
+    return () => {
+      for (const type of types) el.removeEventListener(type, onTouch);
+      contacts.liftOthers([]);
+    };
+  }, [getInputRect, showTouchIndicators]);
 
   // Scroll-to-pan: mouse-wheel/trackpad scrolling over the device is forwarded
   // as a native scroll event so iOS pans content exactly as it would for a
@@ -938,9 +930,9 @@ export function SimulatorView({
             cornerShape: clipStyle?.cornerShape,
           } as CSSProperties}
         >
-        {useAvcc ? (
-          <canvas ref={canvasRef} style={canvasStyle} />
-        ) : (
+        {/* After a switch to MJPEG the last H.264 picture stays under the first JPEG. */}
+        {(useAvcc || avccPictureUrl === url) && <canvas ref={canvasRef} style={canvasStyle} />}
+        {!useAvcc && (
           <img
             ref={imgRef}
             src={relayMode ? undefined : streamUrl}
@@ -949,6 +941,8 @@ export function SimulatorView({
               const el = e.currentTarget;
               if (el.naturalWidth > 0 && el.naturalHeight > 0) {
                 if (!relayMode) {
+                  // Not in noteFrame: the side fetch can see a frame before this image shows one.
+                  setPictureUrl(url);
                   const watchdog = directImageFrameRef.current;
                   if (watchdog?.streamUrl === streamUrl) watchdog.noteFrame();
                   else earlyImageLoadRef.current = streamUrl;
@@ -964,6 +958,7 @@ export function SimulatorView({
             ref={relayImgRef}
             draggable={false}
             onLoad={(e) => {
+              setPictureUrl(url);
               const el = e.currentTarget;
               if (el.naturalWidth > 0 && el.naturalHeight > 0) {
                 updateScreenConfig({ width: el.naturalWidth, height: el.naturalHeight });
@@ -1000,7 +995,7 @@ export function SimulatorView({
               return;
             }
 
-            showTouchIndicator(x, y);
+            showTouchIndicators([{ x, y }]);
             const edge = homeIndicatorEdge(y);
             if (edge !== undefined) {
               edgeGestureRef.current = true;
@@ -1045,7 +1040,7 @@ export function SimulatorView({
               return;
             }
 
-            moveTouchIndicator(x, y);
+            if (touchActiveRef.current) showTouchIndicators([{ x, y }]);
             if (edgeGestureRef.current) {
               sendTouch({ type: "move", x, y, edge: HID_EDGE_BOTTOM });
             } else {
@@ -1083,7 +1078,7 @@ export function SimulatorView({
               return;
             }
 
-            hideTouchIndicator();
+            showTouchIndicators([]);
             if (edgeGestureRef.current) {
               const rect = getInputRect();
               if (rect) {
@@ -1106,7 +1101,7 @@ export function SimulatorView({
               return;
             }
 
-            hideTouchIndicator();
+            showTouchIndicators([]);
             if (edgeGestureRef.current) {
               const rect = getInputRect();
               if (rect) {
@@ -1120,90 +1115,17 @@ export function SimulatorView({
             if (e.buttons > 0) handleTouch("end", e);
             setFingerIndicators(null);
           }}
-          onTouchStart={(e) => {
-            e.preventDefault();
-            const rect = getInputRect();
-            if (!rect) return;
-
-            if (e.touches.length >= 2) {
-              // Two fingers down — start multi-touch, ending a single touch first
-              liftSingleTouch(e.timeStamp);
-              const fingers = touchPair(e.touches, rect);
-              realMultiTouchRef.current = true;
-              multiTouchActiveRef.current = true;
-              lastPairRef.current = fingers;
-              setFingerIndicators(fingers);
-              sendMultiTouch({ type: "begin", ...fingers, t: e.timeStamp });
-              return;
-            }
-
-            const touch = e.touches[0];
-            if (!touch) return;
-            const point = touchPoint(touch, rect);
-            const edge = homeIndicatorEdge(point.y);
-            const single = edge === undefined ? point : { ...point, edge };
-            singleTouchRef.current = single;
-            showTouchIndicator(point.x, point.y);
-            sendTouch({ type: "begin", ...single, t: e.timeStamp });
-          }}
-          onTouchMove={(e) => {
-            e.preventDefault();
-            const rect = getInputRect();
-            if (!rect) return;
-
-            if (realMultiTouchRef.current && e.touches.length >= 2) {
-              const fingers = touchPair(e.touches, rect);
-              lastPairRef.current = fingers;
-              setFingerIndicators(fingers);
-              sendMultiTouch({ type: "move", ...fingers, t: e.timeStamp });
-              return;
-            }
-
-            // The finger left over from a pinch is not a new touch.
-            const previous = singleTouchRef.current;
-            const touch = e.touches[0];
-            if (!previous || !touch) return;
-            // A home-indicator gesture keeps its edge for the whole drag.
-            const single = { ...previous, ...touchPoint(touch, rect) };
-            singleTouchRef.current = single;
-            moveTouchIndicator(single.x, single.y);
-            sendTouch({ type: "move", ...single, t: e.timeStamp });
-          }}
-          onTouchEnd={(e) => {
-            e.preventDefault();
-            const rect = getInputRect();
-            const touch = e.changedTouches[0];
-            if (rect && touch && singleTouchRef.current) {
-              singleTouchRef.current = { ...singleTouchRef.current, ...touchPoint(touch, rect) };
-            }
-            liftSingleTouch(e.timeStamp);
-            if (e.touches.length < 2) liftTouchPair(e.timeStamp);
-          }}
-          onTouchCancel={(e) => {
-            // The browser took the touch over (system gesture, alert, rotation)
-            // and no touchend follows. Without a lift the finger stays down in
-            // the simulator and later taps are ignored.
-            liftSingleTouch(e.timeStamp);
-            liftTouchPair(e.timeStamp);
-          }}
         />
-        {/* Single-touch indicator (hidden by default, shown via ref) */}
-        <div
-          ref={touchIndicatorRef}
-          data-testid="touch-indicator"
-          style={{
-            position: "absolute",
-            display: "none",
-            width: 24,
-            height: 24,
-            borderRadius: "50%",
-            background: "rgba(59,130,246,0.5)",
-            boxShadow: "0 0 8px rgba(59,130,246,0.3)",
-            transform: "translate(-50%, -50%)",
-            pointerEvents: "none",
-          }}
-        />
-        {/* Multi-touch finger indicators */}
+        {/* Finger indicators (hidden by default, driven via refs) */}
+        {Array.from({ length: MAX_CONTACTS }, (_, i) => (
+          <div
+            key={i}
+            ref={(el) => { indicatorRefs.current[i] = el; }}
+            data-testid="touch-indicator"
+            style={touchIndicatorStyle}
+          />
+        ))}
+        {/* Alt+drag finger indicators */}
         {fingerIndicators && (
           <>
             <div
@@ -1216,11 +1138,10 @@ export function SimulatorView({
             />
           </>
         )}
-        {!connected && !error && (
-          <div style={{...overlayStyle, ...(imageStyle || {})}}>
-            <span style={{ color: "#888", fontSize: 14 }}>Connecting...</span>
-          </div>
+        {!connected && !error && hasPicture && (
+          <div role="status" style={noticeStyle}>Reconnecting…</div>
         )}
+        {!error && <StreamLoader key={url} ready={hasPicture} style={imageStyle} />}
         {error && (
           <div style={overlayStyle}>
             <span
@@ -1299,6 +1220,18 @@ export function SimulatorView({
   );
 }
 
+const touchIndicatorStyle: React.CSSProperties = {
+  position: "absolute",
+  display: "none",
+  width: 24,
+  height: 24,
+  borderRadius: "50%",
+  background: "rgba(59,130,246,0.5)",
+  boxShadow: "0 0 8px rgba(59,130,246,0.3)",
+  transform: "translate(-50%, -50%)",
+  pointerEvents: "none",
+};
+
 const slowOverlayStyle: React.CSSProperties = {
   position: "absolute",
   top: 8,
@@ -1308,6 +1241,14 @@ const slowOverlayStyle: React.CSSProperties = {
   borderRadius: 6,
   padding: "4px 12px",
   pointerEvents: "none",
+};
+
+const noticeStyle: React.CSSProperties = {
+  ...slowOverlayStyle,
+  top: "auto",
+  bottom: 24,
+  color: "#fff",
+  fontSize: 13,
 };
 
 const overlayStyle: React.CSSProperties = {

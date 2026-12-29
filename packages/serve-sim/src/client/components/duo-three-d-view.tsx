@@ -7,11 +7,12 @@ import { duoHardwarePositions, duoPoseKey } from "../utils/duo-controls-position
 import { duoHardwareKeys, HardwareKey } from "./duo-hardware-controls";
 
 import type { StreamConfig } from "../types";
-import { beginDuoTouch, moveDuoTouch, type DuoTouchPoint } from "../utils/duo-home-gesture";
+import { beginDuoTouch } from "../utils/duo-home-gesture";
+import { TouchContacts, type MultiTouch, type SingleTouch } from "../utils/touch-contacts";
 import type { StreamError } from "../utils/stream-retry";
+import { StreamLoader } from "../simulator/stream-loader";
 import { StreamErrorPanel } from "./stream-error-panel";
 import { simEndpoint } from "../utils/sim-endpoint";
-type Point = DuoTouchPoint;
 export function DuoThreeDView({ url, projection, onTouch, onMultiTouch, onError, onHardwarePress, onStreamingChange, onStreamError, screenConfig, children }: {
   children?: React.ReactNode;
   /** Latest stream failure (503 reason, empty response), or null once frames flow. */
@@ -21,8 +22,8 @@ export function DuoThreeDView({ url, projection, onTouch, onMultiTouch, onError,
   onStreamingChange: (streaming: boolean) => void;
   onHardwarePress: React.ComponentProps<typeof HardwareKey>["onPress"];
   url: string; projection: DuoProjection | null;
-  onTouch: (event: { type: string; x: number; y: number; edge?: number }) => void;
-  onMultiTouch: (event: { type: string; x1: number; y1: number; x2: number; y2: number }) => void;
+  onTouch: (event: SingleTouch) => void;
+  onMultiTouch: (event: MultiTouch) => void;
 }) {
   const hardwarePositions = duoHardwarePositions(projection);
   const poseKey = duoPoseKey(projection);
@@ -39,16 +40,16 @@ export function DuoThreeDView({ url, projection, onTouch, onMultiTouch, onError,
   useEffect(() => { streamErrorHandler.current?.(streamError); }, [streamError]);
   // Unmounting (leaving a foldable) must not leave the last error showing.
   useEffect(() => () => streamErrorHandler.current?.(null), []);
-  const [hasFrame, setHasFrame] = useState(false);
+  // The stream whose picture has decoded; a blob URL alone is not a picture yet.
+  const [pictureUrl, setPictureUrl] = useState<string | null>(null);
+  const hasPicture = pictureUrl === url;
   const errorHandler = useRef(onError);
   errorHandler.current = onError;
   useEffect(() => {
     let currentUrl: string | null = null;
     const watchdog = setTimeout(() => errorHandler.current?.(), 12000);
-    setHasFrame(false);
     const unsubscribe = subscribeFrame((blobUrl) => {
       clearTimeout(watchdog);
-      setHasFrame(true);
       const previous = currentUrl;
       currentUrl = blobUrl;
       if (image.current) image.current.src = blobUrl;
@@ -60,55 +61,40 @@ export function DuoThreeDView({ url, projection, onTouch, onMultiTouch, onError,
       if (currentUrl) URL.revokeObjectURL(currentUrl);
     };
   }, [subscribeFrame, url]);
-  const points = useRef(new Map<number, Point>());
-  useEffect(() => () => {
-    const [a, b] = [...points.current.values()];
-    if (a && b) onMultiTouch({ type: "end", x1: a.x, y1: a.y, x2: b.x, y2: b.y });
-    else if (a) onTouch({ type: "end", ...a });
-    points.current.clear();
-  }, [onTouch, onMultiTouch]);
-  const pair = () => {
-    const [a,b] = [...points.current.values()];
-    return a && b ? { x1: a.x, y1: a.y, x2: b.x, y2: b.y } : null;
-  };
+  const senders = useRef({ single: onTouch, multi: onMultiTouch });
+  senders.current = { single: onTouch, multi: onMultiTouch };
+  const [contacts] = useState(() => new TouchContacts({
+    single: (touch) => senders.current.single(touch),
+    multi: (touch) => senders.current.multi(touch),
+  }));
+  useEffect(() => () => contacts.liftOthers([]), [contacts]);
   const point = (event: React.PointerEvent<HTMLDivElement>) => {
     const bounds = event.currentTarget.getBoundingClientRect();
     return pointOnDuoScreen(projection, (event.clientX - bounds.left) / bounds.width, (event.clientY - bounds.top) / bounds.height);
   };
   const end = (event: React.PointerEvent<HTMLDivElement>) => {
-    const previous = points.current.get(event.pointerId);
-    if (!previous) return;
-    const two = pair();
-    if (two) { onMultiTouch({ type: "end", ...two }); points.current.clear(); }
-    else { onTouch({ type: "end", ...previous }); points.current.delete(event.pointerId); }
+    contacts.lift([event.pointerId]);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
   };
   return <div aria-label="Interactive 3D iPhone Duo" className="relative w-full h-full bg-transparent select-none" style={{ touchAction: "none", cursor: "pointer", userSelect: "none", WebkitUserSelect: "none" }}
     onPointerDown={(event) => {
-      if (event.button !== 0 || points.current.size >= 2) return;
+      if (event.button !== 0) return;
       const hit = point(event);
       if (!hit) return;
-      const raw = beginDuoTouch(hit, screenConfig);
       event.preventDefault();
-      const first = [...points.current.values()][0];
-      if (first) onTouch({ type: "end", ...first });
-      points.current.set(event.pointerId, raw);
+      // Only a lone finger can swipe home.
+      contacts.press(event.pointerId, contacts.points.length === 0 ? beginDuoTouch(hit, screenConfig) : hit);
       event.currentTarget.setPointerCapture(event.pointerId);
-      const two = pair();
-      if (two) onMultiTouch({ type: "begin", ...two });
-      else onTouch({ type: "begin", ...raw });
     }}
     onPointerMove={(event) => {
-      if (!points.current.has(event.pointerId)) return;
+      if (!contacts.get(event.pointerId)) return;
       const hit = point(event);
-      if (!hit) return;
-      const raw = moveDuoTouch(points.current.get(event.pointerId)!, hit);
-      points.current.set(event.pointerId, raw);
-      const two = pair();
-      if (two) onMultiTouch({ type: "move", ...two }); else onTouch({ type: "move", ...raw });
+      if (hit) contacts.move([[event.pointerId, hit]]);
     }} onPointerUp={end} onPointerCancel={end}>
-    {/* No src until the first frame: hide the element so a failure shows the reason, not a broken image. */}
-    <img ref={image} onError={onError} alt="Live 3D iPhone Duo" draggable={false} className="block w-full h-full object-contain pointer-events-none bg-transparent" style={hasFrame ? undefined : { visibility: "hidden" }} />
+    {/* No picture until the first frame: hide the element so a failure shows the reason, not a broken image.
+        Keyed so a late load from the previous stream can't count for this one. */}
+    <img key={url} ref={image} onLoad={() => setPictureUrl(url)} onError={onError} alt="Live 3D iPhone Duo" draggable={false} className="block w-full h-full object-contain pointer-events-none bg-transparent" style={hasPicture ? undefined : { visibility: "hidden" }} />
+    {!streamError && <StreamLoader ready={hasPicture} style={{ borderRadius: 32 }} />}
     {streamError && <StreamErrorPanel
       title="3D view unavailable"
       error={streamError}

@@ -49,6 +49,7 @@ function harness(opts: {
   const hid: Hid = {
     touch: async (type) => { events.push(`hid.touch:${type}`); return true; },
     multiTouch: async (type) => { events.push(`hid.multiTouch:${type}`); return true; },
+    touches: async () => true,
     button: async (button) => { events.push(`hid.button:${button}`); return true; },
     buttonHid: async () => { events.push("hid.buttonHid"); return true; },
     key: async (type) => { events.push(`hid.key:${type}`); },

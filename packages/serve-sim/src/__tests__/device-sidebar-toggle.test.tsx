@@ -7,7 +7,7 @@ const noop = () => {};
 
 describe("DeviceSidebarToggle", () => {
   test("keeps serve-sim branding under the collapsed sidebar position", () => {
-    const html = renderToStaticMarkup(<DeviceSidebarToggle open={false} onClick={noop} />);
+    const html = renderToStaticMarkup(<DeviceSidebarToggle open={false} phone={false} onClick={noop} />);
 
     expect(html).toContain("top-3");
     expect(html).toContain("left-3");
@@ -17,5 +17,11 @@ describe("DeviceSidebarToggle", () => {
     expect(html).toContain("text-ink-65");
     expect(html).toContain(`href="${SERVE_SIM_REPO_URL}"`);
     expect(html).not.toContain("max-[900px]:hidden");
+  });
+
+  test("sits beside the actions on a phone, clear of the simulator", () => {
+    const html = renderToStaticMarkup(<DeviceSidebarToggle open={false} phone onClick={noop} />);
+    expect(html).toContain("bottom-3");
+    expect(html).not.toContain("top-3");
   });
 });

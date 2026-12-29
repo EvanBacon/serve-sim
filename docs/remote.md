@@ -28,7 +28,8 @@ It runs in the foreground. Ctrl+C stops the preview and the tunnel.
 
 The Viewer URL also works on a phone: touches go to the simulator, browser zoom and pull-to-refresh are off, and the fullscreen button hides everything but the device. Screenshots, recording and WebKit DevTools are left to larger screens.
 
-- **Bitrate**: the H.264 stream is capped at 5 Mbps over the tunnel, since a slow viewer's frames queue up in the tunnel where serve-sim can't see them. Override with `--max-bitrate <Mbps>` (or `SERVE_SIM_MAX_BITRATE`). The same cap paces remote MJPEG viewers (the newest frame wins), so the fallback stream stays current instead of falling seconds behind. Browsers on the host machine itself are not paced.
+- **Slow links**: the viewer acknowledges the H.264 it receives. When it falls behind, serve-sim skips to the newest frame, lowers the bitrate and, if that is not enough, halves the resolution until the link recovers, so the picture stays current instead of lagging. If the stream stalls or reconnects, the last picture stays on screen.
+- **Bitrate**: the H.264 stream starts capped at 5 Mbps over the tunnel. Override with `--max-bitrate <Mbps>` (or `SERVE_SIM_MAX_BITRATE`). The same cap paces remote MJPEG viewers (the newest frame wins), so the fallback stream stays current instead of falling seconds behind. Browsers on the host machine itself are not paced.
 - **Pin the token**: `serve-sim --tunnel --auth-token <token>` (or `SERVE_SIM_AUTH_TOKEN`). Without it, every run gets a fresh token.
 - **Reuse a tunnel you already run** (named cloudflared tunnel, ngrok, Tailscale Serve/Funnel, a reverse proxy) pointed at the preview port:
 

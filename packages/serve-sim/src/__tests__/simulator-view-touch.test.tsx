@@ -44,11 +44,20 @@ afterEach(async () => {
   for (const [name, value] of previous) (globalThis as Record<string, unknown>)[name] = value;
 });
 
-const at = (x: number, y: number) => ({ clientX: x, clientY: y });
+const at = (x: number, y: number, identifier = 0) => ({ clientX: x, clientY: y, identifier });
 async function fire(type: string, touches: object[], changedTouches: object[] = touches) {
   const event = Object.assign(new dom.Event(type, { bubbles: true, cancelable: true }), { touches, changedTouches });
   await act(async () => { layer.dispatchEvent(event as unknown as Event); });
+  return event;
 }
+/** `[type, ids down]` for each frame sent. */
+const frames = () => sent.map(({ type, touches }) =>
+  [type, touches ? (touches as Array<{ id: number }>).map(({ id }) => id) : "single"]);
+const visibleDots = async () => {
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  return [...layer.parentElement!.querySelectorAll('[data-testid="touch-indicator"]')]
+    .filter((el) => (el as HTMLElement).style.display === "block").length;
+};
 
 describe("SimulatorView touches", () => {
   test("a touch the browser cancels is lifted where it was", async () => {
@@ -62,28 +71,44 @@ describe("SimulatorView touches", () => {
     ]);
   });
 
+  test("the browser never gets to start its own gesture", async () => {
+    expect((await fire("touchstart", [at(50, 50)])).defaultPrevented).toBe(true);
+    expect((await fire("touchmove", [at(60, 50)])).defaultPrevented).toBe(true);
+  });
+
+  test("a pinch whose fingers land one after the other is one gesture, with a dot per finger", async () => {
+    await fire("touchstart", [at(40, 50, 1)]);
+    expect(await visibleDots()).toBe(1);
+    await fire("touchstart", [at(40, 50, 1), at(60, 50, 2)], [at(60, 50, 2)]);
+    await fire("touchmove", [at(20, 50, 1), at(80, 50, 2)]);
+    expect(await visibleDots()).toBe(2);
+    await fire("touchend", [], [at(20, 50, 1), at(80, 50, 2)]);
+    expect(await visibleDots()).toBe(0);
+    expect(frames()).toEqual([["begin", "single"], ["move", [1, 2]], ["move", [1, 2]], ["end", []]]);
+    expect(sent[2]).toMatchObject({ x1: 0.2, y1: 0.5, x2: 0.8, y2: 0.5 });
+  });
+
   test("a canceled pinch lifts both fingers", async () => {
-    await fire("touchstart", [at(20, 50)]);
-    await fire("touchstart", [at(20, 50), at(80, 50)]);
+    await fire("touchstart", [at(20, 50, 1)]);
+    await fire("touchstart", [at(20, 50, 1), at(80, 50, 2)], [at(80, 50, 2)]);
     await fire("touchcancel", []);
-    expect(sent.map(({ type, x1 }) => [type, x1 !== undefined])).toEqual([
-      ["begin", false], ["end", false], ["begin", true], ["end", true],
-    ]);
+    expect(frames().at(-1)).toEqual(["end", []]);
   });
 
-  test("the finger left over from a pinch does not start a phantom drag", async () => {
-    await fire("touchstart", [at(20, 50)]);
-    await fire("touchstart", [at(20, 50), at(80, 50)]);
-    await fire("touchend", [at(20, 50)], [at(80, 50)]);
-    const count = sent.length;
-    await fire("touchmove", [at(30, 50)]);
-    await fire("touchend", [], [at(30, 50)]);
-    expect(sent).toHaveLength(count);
+  test("the finger left over from a pinch keeps dragging, as on a device", async () => {
+    await fire("touchstart", [at(20, 50, 1)]);
+    await fire("touchstart", [at(20, 50, 1), at(80, 50, 2)], [at(80, 50, 2)]);
+    await fire("touchend", [at(20, 50, 1)], [at(80, 50, 2)]);
+    await fire("touchmove", [at(30, 50, 1)]);
+    await fire("touchend", [], [at(30, 50, 1)]);
+    expect(frames().slice(2)).toEqual([["end", [1]], ["end", [1]], ["end", []]]);
   });
 
-  test("a second finger ends a home-indicator swipe instead of leaving it down", async () => {
-    await fire("touchstart", [at(50, 99)]);
-    await fire("touchstart", [at(50, 99), at(80, 50)]);
-    expect(sent.map(({ type, edge }) => [type, edge])).toEqual([["begin", 3], ["end", 3], ["begin", undefined]]);
+  test("a second finger does not leave a home-indicator swipe down", async () => {
+    await fire("touchstart", [at(50, 99, 1)]);
+    await fire("touchstart", [at(50, 99, 1), at(80, 50, 2)], [at(80, 50, 2)]);
+    await fire("touchend", [], [at(50, 99, 1), at(80, 50, 2)]);
+    expect(sent[0]).toMatchObject({ type: "begin", edge: 3 });
+    expect(frames().slice(1)).toEqual([["move", [1, 2]], ["end", []]]);
   });
 });

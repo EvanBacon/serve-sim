@@ -43,7 +43,7 @@ function duoSession(createDuoRenderer: DeviceSessionDependencies["createDuoRende
       setPreferredScreenSize: noop,
     },
     hid: {
-      touch: noop, multiTouch: noop, button: noop, buttonHid: noop, key: noop, scroll: noop,
+      touch: noop, multiTouch: noop, touches: noop, button: noop, buttonHid: noop, key: noop, scroll: noop,
       digitalCrown: noop, orientation: async () => false, memoryWarning: noop, softwareKeyboard: noop,
       caDebug: async () => false, hardwareKeyboard: async () => false, pose: async () => false, hinge: async () => false,
       isFoldable: async () => true,

@@ -198,29 +198,30 @@ function Row({
   action?: { title: string; onClick: () => void; icon: ReactNode };
 }) {
   return (
-    <div className="group flex items-baseline gap-2 min-w-0">
+    <div className={`group relative flex items-baseline gap-2 min-w-0 ${action ? "pointer-coarse:items-center" : ""}`}>
       <dt className="m-0 text-[11px] text-ink-50 w-21 shrink-0">{label}</dt>
       <dd
-        className={`m-0 text-ink-90 flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap relative ${mono ? "font-mono text-[11px]" : "text-[12px]"}`}
+        className={`m-0 text-ink-90 flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap ${mono ? "font-mono text-[11px]" : "text-[12px]"}`}
         title={value}
       >
         {value}
-        {action && (
-          <div
-            className="absolute top-0 right-0 bottom-0 pl-7 flex items-center justify-end bg-[linear-gradient(to_right,var(--serve-sim-panel-transparent)_0%,var(--serve-sim-panel)_55%)] [transition:opacity_0.15s_ease,transform_0.15s_ease] opacity-0 translate-x-1 pointer-events-none group-hover:opacity-100 group-hover:translate-x-0 group-hover:pointer-events-auto"
-          >
-            <button
-              type="button"
-              onClick={action.onClick}
-              title={action.title}
-              aria-label={action.title}
-              className="w-5 h-5 flex items-center justify-center bg-transparent border-none rounded text-ink cursor-pointer p-0"
-            >
-              {action.icon}
-            </button>
-          </div>
-        )}
       </dd>
+      {/* Revealed over the value on hover; touch has no hover, so there it takes its own space. */}
+      {action && (
+        <dd
+          className="m-0 absolute top-0 right-0 bottom-0 pl-7 flex pointer-coarse:static pointer-coarse:pl-0 pointer-coarse:bg-none pointer-coarse:opacity-100 pointer-coarse:translate-x-0 pointer-coarse:pointer-events-auto items-center justify-end bg-[linear-gradient(to_right,var(--serve-sim-panel-transparent)_0%,var(--serve-sim-panel)_55%)] [transition:opacity_0.15s_ease,transform_0.15s_ease] opacity-0 translate-x-1 pointer-events-none group-hover:opacity-100 group-hover:translate-x-0 group-hover:pointer-events-auto"
+        >
+          <button
+            type="button"
+            onClick={action.onClick}
+            title={action.title}
+            aria-label={action.title}
+            className="w-5 h-5 pointer-coarse:size-11 pointer-coarse:[&>svg]:size-4 flex items-center justify-center bg-transparent border-none rounded text-ink cursor-pointer p-0"
+          >
+            {action.icon}
+          </button>
+        </dd>
+      )}
     </div>
   );
 }

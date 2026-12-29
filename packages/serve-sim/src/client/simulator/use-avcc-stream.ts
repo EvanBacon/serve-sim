@@ -28,8 +28,9 @@ export interface UseAvccStreamOptions {
    * hiccup. A hardware decoder that fails before producing any frame (no
    * hardware H.264 decoder on the machine) is first retried once with the
    * preference relaxed to `"no-preference"` (the browser may pick software or
-   * hardware again); if that retry fails too, or a decoder fails after it was
-   * already decoding, this is called. When provided it *replaces*
+   * hardware again). A decoder that fails after it was already decoding is
+   * replaced a few times ({@link MAX_DECODER_RECOVERIES}). When neither helps,
+   * this is called. When provided it *replaces*
    * {@link onError} for these failures: the consumer is expected to downgrade
    * to MJPEG (H.264 decode is no longer viable — e.g. a screen recorder
    * starving VideoToolbox mid-stream), so the failure is recovered from rather
@@ -45,6 +46,24 @@ export interface UseAvccStreamOptions {
 }
 
 const RETRY_DELAY_MS = 1000;
+
+/**
+ * A decoder that was working and then failed is replaced over a fresh
+ * connection (which opens with a keyframe) this many times per window before
+ * the stream is downgraded to MJPEG. One lost decoder (a screen recording
+ * starting, the phone reclaiming it) is not worth a stream that costs ~20× the
+ * bandwidth for the rest of the session.
+ */
+const MAX_DECODER_RECOVERIES = 3;
+const DECODER_RECOVERY_WINDOW_MS = 60_000;
+
+/** Viewer→server message handled count: `[0x01][count:u32-be]` (see viewer-ack-window.ts). */
+const ACK_TAG = 0x01;
+/**
+ * Chunks a decoder may hold and still count as keeping up. Beyond that they are
+ * acknowledged as it takes them, so the server slows down for a busy phone too.
+ */
+const DECODE_QUEUE_SLACK = 2;
 
 /**
  * How long the `/stream.avcc` WebSocket upgrade may take to open on a loopback
@@ -152,6 +171,9 @@ export function useAvccStream({
     // connection must not drop the one that replaced it.
     let connectionId = 0;
     let decoderConnectionId = -1;
+    let recoveries: number[] = [];
+    // Tells the server how much of the current WebSocket has been handled.
+    let acknowledge: (() => void) | null = null;
 
     const isLive = () => !stopped && !controller.signal.aborted;
 
@@ -198,9 +220,25 @@ export function useAvccStream({
     // starvation case, which stays fatal (→ MJPEG).
     const canRetryInSoftware = () => acceleration === "prefer-hardware" && !hardwareDecoded;
 
+    /** Replace a decoder that stopped working. False once that has been tried enough. */
+    const recoverDecoder = (): boolean => {
+      const now = Date.now();
+      recoveries = recoveries.filter((at) => now - at < DECODER_RECOVERY_WINDOW_MS);
+      if (recoveries.length >= MAX_DECODER_RECOVERIES) return false;
+      recoveries.push(now);
+      // Whatever took the hardware decoder may still hold it.
+      acceleration = "no-preference";
+      closeDecoder();
+      retryNow = true;
+      dropConnection?.();
+      return true;
+    };
+
     const makeDecoder = () => {
+      let decoded = false;
       const created: VideoDecoder = new VideoDecoder({
         output: (frame) => {
+          decoded = true;
           try {
             if (created === decoder && acceleration === "prefer-hardware") hardwareDecoded = true;
             if (isLive()) paint(frame, frame.displayWidth, frame.displayHeight);
@@ -230,9 +268,11 @@ export function useAvccStream({
             closeDecoder();
             return;
           }
+          if (decoded && recoverDecoder()) return;
           reportDecodeFailure(`decoder: ${err.message}`);
         },
       });
+      created.ondequeue = () => acknowledge?.();
       return created;
     };
 
@@ -285,8 +325,9 @@ export function useAvccStream({
           }),
         );
         timestamp += FRAME_DURATION_US;
-      } catch {
-        /* drop undecodable frame */
+      } catch (err) {
+        // Every later delta depends on this chunk and no keyframe is coming.
+        if (!recoverDecoder()) reportDecodeFailure(`decode: ${(err as Error).message}`);
       }
     };
 
@@ -338,9 +379,21 @@ export function useAvccStream({
           return;
         }
         ws.binaryType = "arraybuffer";
+        let handled = 0;
+        let acked = -1;
+        const sendAck = () => {
+          const count = Math.max(acked, handled - Math.max(0, (decoder?.decodeQueueSize ?? 0) - DECODE_QUEUE_SLACK));
+          if (settled || count === acked) return;
+          acked = count;
+          const message = new DataView(new ArrayBuffer(5));
+          message.setUint8(0, ACK_TAG);
+          message.setUint32(1, count);
+          ws.send(message.buffer);
+        };
         const finish = () => {
           if (settled) return;
           settled = true;
+          if (acknowledge === sendAck) acknowledge = null;
           clearTimeout(idleTimer);
           clearTimeout(handshakeTimer);
           controller.signal.removeEventListener("abort", finish);
@@ -367,6 +420,9 @@ export function useAvccStream({
           if (settled) return;
           clearTimeout(handshakeTimer);
           armIdle();
+          // Announce that this viewer acknowledges, before the first frame.
+          acknowledge = sendAck;
+          sendAck();
           if (statsRef.current) statsRef.current.connections++;
         };
         ws.onmessage = (event) => {
@@ -379,6 +435,8 @@ export function useAvccStream({
           // One envelope per message; the demuxer still validates framing.
           for (const chunk of demuxer.push(value)) handleChunk(chunk.type, chunk.payload);
           if (statsRef.current) statsRef.current.bufferedBytes = demuxer.buffered;
+          handled++;
+          sendAck();
         };
         ws.onerror = finish;
         ws.onclose = finish;

@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  PHONE_ACTIONS_PILL_STYLE,
+  PHONE_ACTIONS_ROW_CLASS,
   SIM_ACTIONS_BUTTONS_STYLE,
   SIM_ACTIONS_PILL_STYLE,
   SIM_ACTIONS_ROW_CLASS,
@@ -29,6 +31,14 @@ describe("simulator actions toolbar layout", () => {
     expect(SIM_ACTIONS_BUTTONS_STYLE.flexWrap).toBe("wrap");
     expect(SIM_ACTIONS_BUTTONS_STYLE.flexShrink).toBe(1);
     expect(SIM_ACTIONS_BUTTONS_STYLE.minWidth).toBe(0);
+  });
+
+  test("four phone actions fit the single reserved row at 320px", () => {
+    const corners = Number(PHONE_ACTIONS_ROW_CLASS.match(/100vw-(\d+)px/)![1]);
+    const side = Number(String(PHONE_ACTIONS_PILL_STYLE.padding).match(/ (\d+)px$/)![1]);
+    const border = 1;
+    expect(320 - corners - 2 * (side + border)).toBeGreaterThanOrEqual(4 * 44 + 3 * 4);
+    expect(clientTsx).toContain("PHONE_ACTIONS_PILL_STYLE");
   });
 
   test("the inspect button never shrinks out of round", () => {

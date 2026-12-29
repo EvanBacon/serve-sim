@@ -497,6 +497,31 @@ actor HIDInjector {
         return rawSend(rawMsg, release: eventType == 2)
     }
 
+    /// Send every finger on the screen; one missing since the last message has
+    /// lifted. A finger keeps its identity in the guest for as long as its slot
+    /// stays down. `down` false lifts the last ones.
+    func sendTouches(_ fingers: [IndigoFingerMessage.Finger], down: Bool, screenWidth: Int, screenHeight: Int) -> Bool {
+        guard let mouseFunc else { return false }
+        updateTouchTarget(width: screenWidth, height: screenHeight)
+        var origin = CGPoint.zero
+        var other = CGPoint.zero
+        guard let template = mouseFunc(&origin, &other, touchTarget, 1, 1.0, 1.0, 0) else {
+            print("[hid] IndigoHIDMessageForMouseNSEvent returned nil for multi-touch")
+            return false
+        }
+        defer { free(template) }
+        guard let msg = IndigoFingerMessage.make(
+            template: template, templateSize: malloc_size(template), fingers: fingers, down: down
+        ) else {
+            print("[hid] Unexpected Indigo multi-touch layout; touch not sent")
+            return false
+        }
+        hidLog("[hid] Touches \(down ? "down" : "up") " + fingers.map {
+            "\($0.slot)=(\(String(format: "%.3f", $0.x)),\(String(format: "%.3f", $0.y)))"
+        }.joined(separator: " "))
+        return rawSend(msg, release: !down)
+    }
+
     // MARK: - Button events
 
     // idb eventSource constants (first arg to IndigoHIDMessageForButton)

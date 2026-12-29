@@ -9,13 +9,14 @@ import {
 } from "../device-session";
 import { acceptAvccWebSocket } from "../middleware";
 import { servePreview, type PreviewServer } from "../runtime";
+import { HEARTBEAT_MS } from "../viewer-ack-window";
 
 // `/stream.avcc` over a WebSocket: Cloudflare quick tunnels buffer a long GET
 // response for ~30 s (cloudflared#1449) but pass WebSocket messages through,
 // so the viewer prefers this path. Auth/origin rejection for the route is
 // covered alongside `/ws` in remote-access.test.ts.
 
-type AvccCallback = (frame: { data: Uint8Array; width: number; height: number; isDescription: boolean; isKeyframe: boolean }) => Promise<void>;
+type AvccCallback = (frame: { data: Uint8Array; width: number; height: number; isDescription: boolean; isKeyframe: boolean }) => Promise<number | void>;
 
 const envelope = (tag: number, ...payload: number[]) => {
   const out = Buffer.alloc(5 + payload.length);
@@ -45,6 +46,7 @@ function dependencies(capture: Partial<DeviceSessionDependencies["capture"]> = {
     hid: {
       touch: async () => {},
       multiTouch: async () => {},
+      touches: async () => {},
       button: async () => {},
       buttonHid: async () => {},
       key: async () => {},
@@ -180,6 +182,8 @@ class SlowAvccSocket extends EventEmitter implements AvccMessageSocket {
     this.queued.push({ payload, flushed });
   }
 
+  onMessage(): void {}
+
   flush(): void {
     for (const { payload, flushed } of this.queued.splice(0)) {
       this.wire.push(Buffer.from(payload));
@@ -241,6 +245,37 @@ describe("/stream.avcc WebSocket backpressure", () => {
     await delivery;
     expect(settled).toBe(true);
     await waitFor(() => unsubscribed);
+  });
+});
+
+describe("/stream.avcc viewer acknowledgements", () => {
+  test("a viewer that stops acknowledging holds the native callback, and an ack releases it", async () => {
+    let onFrame!: AvccCallback;
+    const session = new DeviceSession("TEST-UDID", dependencies({
+      subscribeAvcc: async (callback) => { onFrame = callback; return () => {}; },
+    }));
+    const { ws } = await connect(await serveSession(session));
+    await waitFor(() => onFrame !== undefined);
+    const ack = (count: number) => {
+      const message = Buffer.alloc(5);
+      message[0] = 0x01;
+      message.writeUInt32BE(count, 1);
+      ws.send(message);
+    };
+    const frame = (data: Uint8Array) => onFrame({ data, width: 1, height: 1, isDescription: false, isKeyframe: false });
+    ack(0);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await frame(envelope(0x02, 1));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    let done = false;
+    const held = frame(envelope(0x03, 2)).then((scale) => { done = true; return scale; });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(done).toBe(false);
+    const acked = performance.now();
+    ack(2); // both frames; this fixture has no seed
+    expect(await held).toBeLessThanOrEqual(1);
+    // Released by the ack, not by the heartbeat about 900 ms from now.
+    expect(performance.now() - acked).toBeLessThan(HEARTBEAT_MS / 2);
   });
 });
 

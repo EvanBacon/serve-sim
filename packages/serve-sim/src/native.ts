@@ -20,6 +20,14 @@ export type { KeyType } from "./key-sequencer";
 
 const require = createRequire(import.meta.url);
 
+/** One contact of a multi-touch gesture. */
+export type TouchFinger = {
+  /** 1-based slot (up to 5), stable from touch-down to lift. */
+  id: number;
+  x: number;
+  y: number;
+};
+
 // The addon exposes two NodeClasses (SimHID, SimCapture) plus two async
 // functions. NodeClass instances clean up their native resources when the JS
 // handle is garbage-collected (Swift `deinit`), so there are no explicit
@@ -28,6 +36,8 @@ interface SimHIDHandle {
   /** Resolves whether the event reached the HID client (addons before #136 resolve undefined). */
   touch(type: TouchType, x: number, y: number, w: number, hh: number, edge: number): Promise<boolean | void>;
   multiTouch(type: TouchType, x1: number, y1: number, x2: number, y2: number, w: number, hh: number): Promise<boolean | void>;
+  /** `[slot, x, y]` per finger. */
+  touches(fingers: number[], down: boolean, w: number, hh: number): Promise<boolean>;
   button(button: string): Promise<boolean | void>;
   buttonHid(page: number, usage: number, phase: ButtonPhase): Promise<boolean | void>;
   key(type: KeyType, usage: number): Promise<void>;
@@ -96,7 +106,7 @@ type RawFrameCallback = (
   width: number,
   height: number,
   flags: number,
-) => Promise<void>;
+) => Promise<number | void>;
 
 const CODEC_MJPEG = 0;
 const CODEC_AVCC = 1;
@@ -401,6 +411,15 @@ export class NativeHid {
     return this.delivered("multiTouch", () => this.settled(() => this.handle.multiTouch(type, x1, y1, x2, y2, w, h)));
   }
 
+  /**
+   * Every finger on the screen: one left out since the last call has lifted, the
+   * others keep their identity. `down` false lifts the last ones.
+   */
+  touches(fingers: TouchFinger[], down: boolean, w: number, h: number): Promise<boolean> {
+    const values = fingers.flatMap(({ id, x, y }) => [id, x, y]);
+    return this.delivered("touches", () => this.settled(() => this.handle.touches(values, down, w, h)));
+  }
+
   async button(button: string, signal?: AbortSignal): Promise<boolean> {
     if (button !== "home") {
       return this.delivered("button", () => this.settled(this.viaDuoHelper(() => this.handle.button(button))));
@@ -539,7 +558,11 @@ export class NativeCapture {
     });
   }
 
-  subscribeAvcc(onFrame: (frame: AvccFrame) => Promise<void>): Promise<() => void | Promise<void>> {
+  /**
+   * `onFrame` may resolve to the fraction (0–1] of the full bitrate the viewer's
+   * link can take; the encoder follows it from the next frame.
+   */
+  subscribeAvcc(onFrame: (frame: AvccFrame) => Promise<number | void>): Promise<() => void | Promise<void>> {
     return this.handle.subscribe(CODEC_AVCC, (data, width, height, flags) => {
       return onFrame({
         data,

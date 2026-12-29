@@ -16,6 +16,10 @@ import type { CSSProperties } from "react";
 export const SIM_ACTIONS_ROW_CLASS =
   "inline-flex w-max max-w-[calc(100vw-16px)] shrink-0 items-center justify-center gap-2";
 
+/** On a phone the sidebar buttons share the row, one in each corner. */
+export const PHONE_ACTIONS_ROW_CLASS =
+  "inline-flex w-max max-w-[calc(100vw-120px)] shrink-0 items-center justify-center gap-2";
+
 /** Pill style for phones/tablets/watches (Duo keeps its own nowrap layout). */
 export const SIM_ACTIONS_PILL_STYLE: CSSProperties = {
   alignSelf: "center",
@@ -26,6 +30,12 @@ export const SIM_ACTIONS_PILL_STYLE: CSSProperties = {
   padding: "6px 8px",
   borderRadius: 18,
 };
+
+/**
+ * Slimmer sides, so that at 320px the four phone actions (188px) still fit the
+ * one row that `PHONE_CHROME_HEIGHT` reserves.
+ */
+export const PHONE_ACTIONS_PILL_STYLE: CSSProperties = { ...SIM_ACTIONS_PILL_STYLE, padding: "6px 4px" };
 
 /** The buttons inside the pill: wrap (centered) instead of overflowing it. */
 export const SIM_ACTIONS_BUTTONS_STYLE: CSSProperties = {

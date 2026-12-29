@@ -1046,7 +1046,7 @@ function rawHidSocket(socket: Socket, head: Buffer): HidSocket {
 /**
  * Adapt a raw upgraded socket into the `/stream.avcc` WebSocket viewer the
  * DeviceSession writes envelopes to. Incoming frames reuse the HID parser
- * (ping → pong, close → shutdown); viewer messages are ignored for now.
+ * (ping → pong, close → shutdown) and carry the viewer's acknowledgements.
  * Each envelope goes out as a header write plus the payload by reference, so
  * the native buffer is not copied and the write callback marks its flush.
  */
@@ -1066,6 +1066,7 @@ function rawAvccSocket(socket: Socket, head: Buffer): AvccMessageSocket {
       socket.write(payload, flushed && (() => flushed()));
       socket.uncork();
     },
+    onMessage: (cb) => control.on("message", cb),
     close: () => control.close(),
   };
 }

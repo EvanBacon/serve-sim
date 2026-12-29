@@ -52,6 +52,7 @@ const unregisterStreamSession = registerDeviceSessionForTests(
     hid: {
       touch: async () => {},
       multiTouch: async () => {},
+      touches: async () => {},
       button: async () => {},
       buttonHid: async () => {},
       key: async () => {},

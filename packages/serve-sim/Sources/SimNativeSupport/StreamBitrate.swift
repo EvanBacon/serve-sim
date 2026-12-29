@@ -23,4 +23,27 @@ public enum StreamBitrate {
         guard let cap, cap > 0 else { return scaled }
         return min(scaled, cap)
     }
+
+    /// Lower than this, one scene change overspends the encoder's budget for
+    /// seconds. A slower link drops frames instead.
+    static let adaptiveFloor = 1_000_000
+
+    /// `bitrate` reduced for a link that can't carry all of it. Never raises it.
+    public static func scaled(_ bitrate: Int, by scale: Double) -> Int {
+        min(bitrate, max(adaptiveFloor, Int(Double(bitrate) * scale)))
+    }
+
+    /// How much to shrink each side of the picture (1 or 2) for a link at `scale`.
+    ///
+    /// Detailed content (a map) at full resolution has a minimum frame size
+    /// that no bitrate setting gets under, so a slow link showed a few sharp
+    /// frames per second. A quarter of the pixels moves smoothly. Full
+    /// resolution returns once the link has fully recovered, typically a few
+    /// seconds after motion stops; the wide gap keeps a borderline link from
+    /// switching (and paying for a keyframe) back and forth.
+    public static func downscale(from current: Int, at scale: Double) -> Int {
+        if scale < 0.35 { return 2 }
+        if scale >= 1 { return 1 }
+        return current
+    }
 }

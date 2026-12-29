@@ -170,7 +170,7 @@ function TextSizeSlider({
   const shown = drag ?? value;
 
   return (
-    <span className="flex w-[120px] min-w-0 flex-col">
+    <span className="relative flex w-[120px] min-w-0 flex-col">
       <Slider
         aria-label="Text Size"
         min={0}
@@ -183,7 +183,7 @@ function TextSizeSlider({
         onKeyUp={flush}
         onBlur={flush}
       />
-      <span aria-hidden className="pointer-events-none mt-[3px] flex justify-between px-[5.5px]">
+      <span aria-hidden className="pointer-events-none mt-[3px] flex justify-between px-[5.5px] pointer-coarse:absolute pointer-coarse:inset-x-0 pointer-coarse:top-7">
         {TEXT_SIZE_CATEGORIES.map((category) => (
           <span key={category} className="size-[2px] rounded-full bg-ink/40" />
         ))}
@@ -212,7 +212,8 @@ export function SettingSelect({
       options={options}
       disabled={disabled}
       onChange={onChange}
-      className="bg-ink/[0.06] border border-ink/10 rounded-md text-ink-90 text-[12px] py-0.5 px-2 min-w-0 max-w-[150px] disabled:text-ink-40"
+      className="bg-transparent border-none p-0 text-ink-90 text-[12px] min-w-0 max-w-[150px] disabled:text-ink-40"
+      valueClassName="ml-auto w-fit max-w-full bg-ink/[0.06] border border-ink/10 rounded-md py-0.5 px-2 pointer-coarse:py-1.5 pointer-coarse:px-2.5"
     />
   );
 }
