@@ -43,6 +43,8 @@ Use [verification.md](verification.md) for historical validation; its earlier
   pose list; no tent/tabletop or other hinge presets appear as buttons.
 - [ ] Pinch must not change the hinge angle. Folding is controlled by pose
   buttons or the Alt slider; two-finger screen input remains available to apps.
+- [ ] A finger that joins or leaves a touch does not lift the others: fingers
+  landing one after the other are one pinch in the guest, not a tap and a pinch.
 - [ ] While the Duo is shut down, touch, buttons, pose, hinge, and rotate
   report failure instead of acking. After the same Duo boots again under a
   server that stayed up, touch and pose work again without a restart: the
@@ -119,7 +121,10 @@ Use [verification.md](verification.md) for historical validation; its earlier
 
 ## Connection and screenshots
 
-- [ ] The status pill becomes live when the 3D stream delivers frames. A working
+- [ ] A shimmer covers the view until the first frame, then fades out over it. It
+  does not return for a stall; the last picture stays up.
+- [ ] On desktop, the status pill becomes live when the 3D stream delivers frames
+  (a phone hides the pill to give the simulator its row). A working
   device must not remain labeled connecting. A broken stream retries and updates
   status; reconnecting restores the current model and active display.
 - [ ] Screenshot captures the active app framebuffer, not the rendered shell.

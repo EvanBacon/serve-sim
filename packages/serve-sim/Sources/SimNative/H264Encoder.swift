@@ -32,6 +32,8 @@ actor H264Encoder {
     private let maxBitrate: Int?
     private var emittedDescription = false
     private var frameCount: Int64 = 0
+    private var bitrateScale = 1.0
+    private var downscale = 1
 
     private let diagnostics: EncoderDiagnostics?
 
@@ -48,8 +50,9 @@ actor H264Encoder {
     /// Encode one frame. Real-time VideoToolbox sessions may deliberately drop
     /// a frame under pressure; that is reported as `nil`, not as an error.
     func encode(_ source: CVPixelBuffer, forceKeyframe: Bool = false) async throws -> Encoded? {
-        let w = Int32(CVPixelBufferGetWidth(source))
-        let h = Int32(CVPixelBufferGetHeight(source))
+        // VideoToolbox scales the source to the session's size. 4:2:0 needs even sides.
+        let w = Int32(CVPixelBufferGetWidth(source) / downscale / 2 * 2)
+        let h = Int32(CVPixelBufferGetHeight(source) / downscale / 2 * 2)
         if session == nil || w != width || h != height {
             width = w
             height = h
@@ -88,6 +91,25 @@ actor H264Encoder {
         guard result.status == noErr else { throw Errors.encodingFailed(result.status) }
         guard let buffer = result.buffer else { throw Errors.missingSampleBuffer }
         return try extract(from: buffer)
+    }
+
+    /// Follow a viewer's link: encode at `scale` of the full bitrate from the next frame on.
+    func setBitrateScale(_ scale: Double) {
+        guard scale.isFinite, scale > 0, scale <= 1, scale != bitrateScale else { return }
+        bitrateScale = scale
+        // A new size takes effect with the next frame, which rebuilds the
+        // session and so opens with its own decoder config and keyframe.
+        downscale = StreamBitrate.downscale(from: downscale, at: scale)
+        if let session {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
+        }
+    }
+
+    private var bitrate: Int {
+        StreamBitrate.scaled(
+            StreamBitrate.average(width: Int(width), height: Int(height), fps: Int(fps), cap: maxBitrate),
+            by: bitrateScale
+        )
     }
 
     func stop() {
@@ -145,14 +167,13 @@ actor H264Encoder {
             (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue!),
             (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse!),
-            (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: StreamBitrate.average(
-                width: Int(width), height: Int(height), fps: Int(fps), cap: maxBitrate
-            ))),
+            (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate)),
             (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps)),
-            // 5s keyframe interval: IDRs are far larger than P-frames, so
-            // spacing them out keeps scroll/animation smooth. Late joiners
-            // don't wait for the natural IDR — we force one on connect.
-            (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: fps * 5)),
+            // No periodic keyframes. An IDR is many times a P-frame, so each one
+            // stalls a slow link, and nothing needs them: the transport is
+            // reliable, and every connection has its own encoder that opens
+            // with an IDR, including one made to replace a failed decoder.
+            (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: Int32.max)),
         ]
         for (key, value) in props {
             VTSessionSetProperty(sess, key: key, value: value as CFTypeRef)

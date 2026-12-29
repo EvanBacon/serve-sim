@@ -31,11 +31,14 @@ protocol FrameEncoder {
     associatedtype Encoded
     /// Whether this encoder reads pixels (and so needs a private frame copy).
     static var readsPixels: Bool { get }
+    /// Whether the encoder's rate control dropped the frame.
+    static func wasDropped(_ encoded: Encoded) -> Bool
     func encode(_ frame: Frame) async throws -> Encoded
 }
 
 extension FrameEncoder {
     static var readsPixels: Bool { true }
+    static func wasDropped(_ encoded: Encoded) -> Bool { false }
 }
 
 protocol CaptureConsuming: Sendable {
@@ -48,6 +51,16 @@ protocol CaptureConsuming: Sendable {
 
 actor CaptureConsumer<E: FrameEncoder>: CaptureConsuming {
     nonisolated let continuation: AsyncStream<Frame>.Continuation
+    private nonisolated let newest = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+
+    /// VideoToolbox's low-latency rate control earns back an overspent budget
+    /// per submitted frame, not per second. After a scene change the screen is
+    /// often still and submits only the 5 fps idle re-emit, so the picture
+    /// froze for seconds. A dropped frame is resubmitted at the encoder's frame
+    /// rate until it goes through, a newer one arrives, or the next idle tick
+    /// is due.
+    private static var dropRetryInterval: Duration { .milliseconds(16) }
+    private static var maxDropRetries: Int { 11 }
 
     init(
         encoder: E,
@@ -61,11 +74,18 @@ actor CaptureConsumer<E: FrameEncoder>: CaptureConsuming {
             bufferingPolicy: .bufferingNewest(1)
         )
         self.continuation = continuation
-        Task {
+        Task { [newest] in
             _ = onFrame.isolation
             for await frame in stream {
                 do {
-                    let encoded = try await encoder.encode(frame)
+                    var encoded = try await encoder.encode(frame)
+                    var retries = 0
+                    while E.wasDropped(encoded), retries < Self.maxDropRetries {
+                        try await Task.sleep(for: Self.dropRetryInterval)
+                        guard newest.withLock({ $0 }) == frame.id else { break }
+                        retries += 1
+                        encoded = try await encoder.encode(frame)
+                    }
                     diagnostics?.recordSuccess(codec: codec)
                     await onFrame(encoded)
                 } catch {
@@ -85,6 +105,7 @@ actor CaptureConsumer<E: FrameEncoder>: CaptureConsuming {
 
     nonisolated func handleFrame(_ frame: Frame) {
         if E.readsPixels, !frame.isPrivateCopy { return }
+        newest.withLock { $0 = frame.id }
         continuation.yield(frame)
     }
 
@@ -268,35 +289,40 @@ actor CaptureEngine {
         })
     }
 
+    /// `onFrame` returns the fraction (0...1] of the full bitrate this viewer's
+    /// link can take, or nil to leave it alone.
     func addAVCCConsumer(
-        onFrame: sending @escaping (Dimensions, Data, Int32) async -> Void
+        onFrame: sending @escaping (Dimensions, Data, Int32) async -> Double?
     ) -> (@Sendable () async -> Void) {
-        addConsumer(encoder: AVCCEncoder(diagnostics: encoderDiagnostics, maxBitrate: maxBitrate)) { [weak self] encoded in
+        let encoder = AVCCEncoder(diagnostics: encoderDiagnostics, maxBitrate: maxBitrate)
+        return addConsumer(encoder: encoder) { [weak self, weak encoder] encoded in
             let flagDescription: Int32 = 1 << 0
             let flagKeyframe: Int32 = 1 << 1
 
             guard let self, let encoded else { return }
             if let description = encoded.description {
-                await onFrame(
+                _ = await onFrame(
                     screenSize,
                     AVCCEnvelope.description(avcc: description),
                     flagDescription,
                 )
             }
+            let bitrateScale: Double?
             switch encoded.kind {
             case .keyframe:
-                await onFrame(
+                bitrateScale = await onFrame(
                     screenSize,
                     AVCCEnvelope.keyframe(avcc: encoded.avcc),
                     flagKeyframe,
                 )
             case .delta:
-                await onFrame(
+                bitrateScale = await onFrame(
                     screenSize,
                     AVCCEnvelope.delta(avcc: encoded.avcc),
                     0,
                 )
             }
+            if let bitrateScale { await encoder?.setBitrateScale(bitrateScale) }
         }
     }
 
@@ -409,6 +435,8 @@ actor ThumbnailEncoder {
 actor AVCCEncoder: FrameEncoder {
     private static let timeout: Duration = .milliseconds(500)
 
+    static func wasDropped(_ encoded: H264Encoder.Encoded?) -> Bool { encoded == nil }
+
     let h264Encoder: H264Encoder
     var forceKeyframe = true
 
@@ -424,6 +452,10 @@ actor AVCCEncoder: FrameEncoder {
         )
         if result != nil { forceKeyframe = false }
         return result
+    }
+
+    func setBitrateScale(_ scale: Double) async {
+        await h264Encoder.setBitrateScale(scale)
     }
 
     deinit {
