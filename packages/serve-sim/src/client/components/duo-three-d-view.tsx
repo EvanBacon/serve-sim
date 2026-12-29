@@ -40,16 +40,16 @@ export function DuoThreeDView({ url, projection, onTouch, onMultiTouch, onError,
   useEffect(() => { streamErrorHandler.current?.(streamError); }, [streamError]);
   // Unmounting (leaving a foldable) must not leave the last error showing.
   useEffect(() => () => streamErrorHandler.current?.(null), []);
-  const [hasFrame, setHasFrame] = useState(false);
+  // The stream whose picture has decoded; a blob URL alone is not a picture yet.
+  const [pictureUrl, setPictureUrl] = useState<string | null>(null);
+  const hasPicture = pictureUrl === url;
   const errorHandler = useRef(onError);
   errorHandler.current = onError;
   useEffect(() => {
     let currentUrl: string | null = null;
     const watchdog = setTimeout(() => errorHandler.current?.(), 12000);
-    setHasFrame(false);
     const unsubscribe = subscribeFrame((blobUrl) => {
       clearTimeout(watchdog);
-      setHasFrame(true);
       const previous = currentUrl;
       currentUrl = blobUrl;
       if (image.current) image.current.src = blobUrl;
@@ -91,9 +91,10 @@ export function DuoThreeDView({ url, projection, onTouch, onMultiTouch, onError,
       const hit = point(event);
       if (hit) contacts.move([[event.pointerId, hit]]);
     }} onPointerUp={end} onPointerCancel={end}>
-    {/* No src until the first frame: hide the element so a failure shows the reason, not a broken image. */}
-    <img ref={image} onError={onError} alt="Live 3D iPhone Duo" draggable={false} className="block w-full h-full object-contain pointer-events-none bg-transparent" style={hasFrame ? undefined : { visibility: "hidden" }} />
-    {!streamError && <StreamLoader ready={hasFrame} style={{ borderRadius: 32 }} />}
+    {/* No picture until the first frame: hide the element so a failure shows the reason, not a broken image.
+        Keyed so a late load from the previous stream can't count for this one. */}
+    <img key={url} ref={image} onLoad={() => setPictureUrl(url)} onError={onError} alt="Live 3D iPhone Duo" draggable={false} className="block w-full h-full object-contain pointer-events-none bg-transparent" style={hasPicture ? undefined : { visibility: "hidden" }} />
+    {!streamError && <StreamLoader ready={hasPicture} style={{ borderRadius: 32 }} />}
     {streamError && <StreamErrorPanel
       title="3D view unavailable"
       error={streamError}

@@ -65,6 +65,7 @@ import { useRecordingToast, useScreenshotToast } from "./hooks/use-screenshot-to
 import { useScreenRecording } from "./hooks/use-screen-recording";
 import { RecordToolbarButton } from "./components/record-toolbar-button";
 import {
+  PHONE_ACTIONS_PILL_STYLE,
   PHONE_ACTIONS_ROW_CLASS,
   SIM_ACTIONS_BUTTONS_STYLE,
   SIM_ACTIONS_PILL_STYLE,
@@ -1413,7 +1414,7 @@ function AppWithConfig({
                   width: "max-content",
                   maxWidth: "none",
                 }
-              : SIM_ACTIONS_PILL_STYLE}
+              : phone ? PHONE_ACTIONS_PILL_STYLE : SIM_ACTIONS_PILL_STYLE}
           >
             <SimulatorToolbar.Actions style={foldable && !phone ? undefined : SIM_ACTIONS_BUTTONS_STYLE}>
               {/* Relaunching is a host action, which a phone on a tunnel cannot use. */}
