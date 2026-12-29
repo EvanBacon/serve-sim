@@ -114,22 +114,24 @@ export function GridPanel({
       </PanelHeader>
 
       <div className="px-4 pb-2 pt-0.5 shrink-0">
-        <label className="flex items-center gap-2 px-2.5 h-8 rounded-lg bg-ink/6 focus-within:bg-ink/10 [transition:background_0.12s]">
+        <label className="flex items-center gap-2 px-2.5 h-8 pointer-coarse:h-11 rounded-lg bg-ink/6 focus-within:bg-ink/10 [transition:background_0.12s]">
           <Search size={14} strokeWidth={2} className="text-ink-40 shrink-0" />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search"
-            className="min-w-0 flex-1 bg-transparent border-none outline-none text-[13px] text-ink-90 placeholder:text-ink-40"
+            className="min-w-0 flex-1 bg-transparent border-none outline-none text-[13px] pointer-coarse:text-base text-ink-90 placeholder:text-ink-40"
           />
           {query && (
             <button
               type="button"
               aria-label="Clear search"
               onClick={() => setQuery("")}
-              className="shrink-0 grid place-items-center size-4 rounded-full bg-ink/15 text-ink-70 hover:bg-ink/25"
+              className="group/clear shrink-0 grid place-items-center pointer-coarse:-mr-2.5 border-none bg-transparent p-0"
             >
-              <X size={9} strokeWidth={3} />
+              <span className="grid place-items-center size-4 rounded-full bg-ink/15 text-ink-70 group-hover/clear:bg-ink/25">
+                <X size={9} strokeWidth={3} />
+              </span>
             </button>
           )}
         </label>
