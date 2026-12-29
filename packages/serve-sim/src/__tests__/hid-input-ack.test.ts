@@ -21,6 +21,7 @@ function session(hid: Partial<Hid>, readDeviceHubInputShadowed: () => Promise<bo
   const base: Hid = {
     touch: async (...args) => { calls.push(["touch", ...args]); return true; },
     multiTouch: async (...args) => { calls.push(["multiTouch", ...args]); return true; },
+    touches: async (...args) => { calls.push(["touches", ...args]); return true; },
     button: async (...args) => { calls.push(["button", ...args]); return true; },
     buttonHid: async (...args) => { calls.push(["buttonHid", ...args]); return true; },
     key: async (...args) => { calls.push(["key", ...args]); },
