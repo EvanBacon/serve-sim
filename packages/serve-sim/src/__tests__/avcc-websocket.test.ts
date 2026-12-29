@@ -9,6 +9,7 @@ import {
 } from "../device-session";
 import { acceptAvccWebSocket } from "../middleware";
 import { servePreview, type PreviewServer } from "../runtime";
+import { HEARTBEAT_MS } from "../viewer-ack-window";
 
 // `/stream.avcc` over a WebSocket: Cloudflare quick tunnels buffer a long GET
 // response for ~30 s (cloudflared#1449) but pass WebSocket messages through,
@@ -270,8 +271,11 @@ describe("/stream.avcc viewer acknowledgements", () => {
     const held = frame(envelope(0x03, 2)).then((scale) => { done = true; return scale; });
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(done).toBe(false);
-    ack(3); // seed (if any) + both frames
+    const acked = performance.now();
+    ack(2); // both frames; this fixture has no seed
     expect(await held).toBeLessThanOrEqual(1);
+    // Released by the ack, not by the heartbeat about 900 ms from now.
+    expect(performance.now() - acked).toBeLessThan(HEARTBEAT_MS / 2);
   });
 });
 

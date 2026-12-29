@@ -158,4 +158,31 @@ describe("SimulatorView relay stale-stream warning", () => {
     await view.frame();
     expect(notice()).toBeNull();
   });
+
+  test("a direct MJPEG stream shimmers until its own image shows a picture", async () => {
+    const realFetch = globalThis.fetch;
+    const realWebSocket = globalThis.WebSocket;
+    // The side reader sees a frame boundary well before the image has decoded.
+    globalThis.fetch = (async () => new Response("--frame\r\n")) as unknown as typeof fetch;
+    globalThis.WebSocket = class { close() {} } as unknown as typeof WebSocket;
+    try {
+      await act(async () => {
+        root = createRoot(container);
+        root.render(<SimulatorView url="http://sim.test/helper/ABC" codec="mjpeg" hideControls />);
+      });
+      await act(async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); });
+      const loader = () => container.querySelector<HTMLElement>('[data-testid="stream-loader"]');
+      expect(loader()!.style.opacity).toBe("1");
+      const image = container.querySelector("img")!;
+      Object.defineProperty(image, "naturalWidth", { value: 10 });
+      Object.defineProperty(image, "naturalHeight", { value: 20 });
+      await act(async () => { image.dispatchEvent(new dom.Event("load") as unknown as Event); });
+      expect(loader()!.style.opacity).toBe("0");
+      await act(async () => { root?.unmount(); });
+      root = undefined;
+    } finally {
+      globalThis.fetch = realFetch;
+      globalThis.WebSocket = realWebSocket;
+    }
+  });
 });

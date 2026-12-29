@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { HEARTBEAT_MS, MAX_QUEUE_MS, ViewerAckWindow } from "../viewer-ack-window";
 
-function setup() {
+/** `tick`: how far the clock moves on every read, as a real one does. */
+function setup(tick = 0) {
   let now = 0;
   let nextId = 1;
   const timers = new Map<number, { at: number; fn: () => void }>();
   const window = new ViewerAckWindow({
-    now: () => now,
+    now: () => (now += tick),
     setTimeout: (fn, ms) => { timers.set(nextId, { at: now + ms, fn }); return nextId++; },
     clearTimeout: (id) => { timers.delete(id as number); },
   });
@@ -132,5 +133,24 @@ describe("ViewerAckWindow", () => {
     expect(congested).toBeLessThan(0.5);
     for (let i = 0; i < 300; i++) await frame(16);
     expect(window.scale).toBeGreaterThan(congested);
+  });
+
+  test("time passing inside an open window is not a hold, so the full bitrate returns", async () => {
+    const { window, advance } = setup(0.001);
+    window.ack(0);
+    window.sent(100);
+    window.ack(1);
+    window.sent(20_000);
+    await advance(400);
+    const held = window.ready();
+    await advance(600);
+    window.ack(2);
+    await held;
+    expect(window.scale).toBeLessThan(1);
+    for (let i = 0; i < 50; i++) {
+      await advance(100);
+      await window.ready();
+    }
+    expect(window.scale).toBe(1);
   });
 });
