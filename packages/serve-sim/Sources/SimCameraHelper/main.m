@@ -4,6 +4,7 @@
 //
 //   - placeholder : programmatically rendered moving frames (default)
 //   - webcam      : live AVCaptureDevice (front Mac camera, Continuity, …)
+//   - webcam-on-demand : live only while a foreground simulated camera is running
 //   - image       : a single PNG/JPEG, written once
 //
 // A UNIX-domain control socket lets the CLI (and the in-page Camera tool)
@@ -12,7 +13,7 @@
 //
 // Command line:
 //   serve-sim-camera-helper --shm <name> [--socket <path>]
-//                           [--source placeholder|webcam|image]
+//                           [--source placeholder|webcam|webcam-on-demand|image|video]
 //                           [--arg <value>]   # webcam name / image path
 //                           [--width 1280] [--height 720]
 //   serve-sim-camera-helper --list
@@ -41,6 +42,7 @@
 #include <stdatomic.h>
 #include <mach/mach_time.h>
 #include "../SimCameraInjector/include/SimCamShared.h"
+#include "SimCamDemand.h"
 
 #pragma mark - Globals (shm + writer)
 
@@ -73,10 +75,10 @@ static NSString *MirrorName(uint8_t code);
 // Publish a fully-prepared BGRA frame (gWidth x gHeight, packed at gWidth*4
 // bytes per row) into the next free ring surface. Writers MUST go through this
 // so latestIndex/frameSeq stay coherent for the dylib's tear-detection check.
-static void PublishFrame(const uint8_t *bgra) {
-    if (!gHeader || !gSurfaceTable || !bgra) return;
+static BOOL PublishFrame(const uint8_t *bgra) {
+    if (!gHeader || !gSurfaceTable || !bgra) return NO;
     uint32_t count = gSurfaceTable->surfaceCount;
-    if (count == 0) return;
+    if (count == 0) return NO;
 
     // Render into a surface the reader isn't holding and isn't the one it last
     // published, so an in-flight frame is never overwritten mid-read.
@@ -91,11 +93,11 @@ static void PublishFrame(const uint8_t *bgra) {
             break;
         }
     }
-    if (!found) return;
+    if (!found) return NO;
     IOSurfaceRef surface = gSurfaces[idx];
     // A source can still be inside PublishFrame while shutdown releases the
     // ring. Bail rather than locking a freed surface (SIGSEGV, exit code null).
-    if (!surface) return;
+    if (!surface) return NO;
     gWriteIndex = idx;
     IOSurfaceLock(surface, 0, NULL);
     uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddress(surface);
@@ -115,6 +117,7 @@ static void PublishFrame(const uint8_t *bgra) {
     atomic_thread_fence(memory_order_release);
     uint64_t next = atomic_fetch_add(&gFrameSeq, 1) + 1;
     atomic_store_explicit(&gHeader->frameSeq, next, memory_order_release);
+    return YES;
 }
 
 #pragma mark - Source pipeline (start / stop / switch)
@@ -123,6 +126,7 @@ typedef NS_ENUM(NSInteger, SimCamSourceKind) {
     SimCamSourceNone = 0,
     SimCamSourcePlaceholder,
     SimCamSourceWebcam,
+    SimCamSourceWebcamOnDemand,
     SimCamSourceImage,
     SimCamSourceVideo,
 };
@@ -135,7 +139,9 @@ static dispatch_source_t gPlaceholderTimer;
 // source's last retain is dropped.
 static dispatch_semaphore_t gPlaceholderStopped;
 static AVCaptureSession *gWebcamSession;
-static SimCamSourceKind gPendingSource;     // for status reporting
+static dispatch_source_t gDemandTimer;
+static SimCamDemand gDemand;
+static NSString *gWebcamError;
 static NSString *gActiveArg = nil;          // selected camera name, image path
 
 @interface SimCamWebcamWriter : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
@@ -406,6 +412,11 @@ static BOOL StartWebcamSource(NSString *deviceArg, NSString **err) {
     if (![sess canAddOutput:out]) { if (err) *err = @"session canAddOutput=NO"; return NO; }
     [sess addOutput:out];
     [sess startRunning];
+    if (!sess.running) {
+        [sess stopRunning];
+        if (err) *err = @"webcam capture session failed to start";
+        return NO;
+    }
     gWebcamSession = sess;
     fprintf(stderr, "[serve-sim-camera] webcam → %s\n", device.localizedName.UTF8String);
     return YES;
@@ -416,6 +427,65 @@ static void StopWebcamSource(void) {
         [gWebcamSession stopRunning];
         gWebcamSession = nil;
     }
+}
+
+static BOOL PublishIdleFrame(void) {
+    // Replace the last QR-bearing frame so a new scan cannot decode it while
+    // the physical camera is warming up.
+    uint8_t *blank = calloc((size_t)gWidth * gHeight, 4);
+    if (!blank) return NO;
+    BOOL published = PublishFrame(blank);
+    free(blank);
+    return published;
+}
+
+// All state transitions and status reads are serialized on gSourceQueue.
+static void StartOnDemandSource(NSString *arg) {
+    gDemand = (SimCamDemand){
+        .previous = atomic_load(&gHeader->demandSeq),
+        .idleFramePending = !PublishIdleFrame(),
+    };
+    atomic_store(&gHeader->webcamOnDemand, 1);
+    gDemandTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gSourceQueue);
+    dispatch_source_set_timer(gDemandTimer, DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(gDemandTimer, ^{
+        if (atomic_load(&gShuttingDown)) return;
+        uint32_t current = atomic_load(&gHeader->demandSeq);
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        switch (SimCamPollDemand(&gDemand, current, now, gWebcamSession.running)) {
+            case SimCamDemandStart: {
+                StopWebcamSource();
+                NSString *error = nil;
+                if (StartWebcamSource(arg, &error)) {
+                    gWebcamError = nil;
+                    gDemand.idleFramePending = false;
+                } else {
+                    gWebcamError = error;
+                    fprintf(stderr, "[serve-sim-camera] on-demand webcam: %s\n", error.UTF8String);
+                }
+                break;
+            }
+            case SimCamDemandStop:
+                StopWebcamSource();
+                gWebcamError = nil;
+                // fall through
+            case SimCamDemandPublishIdle:
+                gDemand.idleFramePending = !PublishIdleFrame();
+                break;
+            case SimCamDemandWait:
+                break;
+        }
+    });
+    dispatch_resume(gDemandTimer);
+}
+
+static void CancelWebcamDemand(void) {
+    if (!gDemandTimer) return;
+    atomic_store(&gHeader->webcamOnDemand, 0);
+    dispatch_source_cancel(gDemandTimer);
+    gDemandTimer = nil;
+    gDemand = (SimCamDemand){0};
+    gWebcamError = nil;
 }
 
 #pragma mark Image source
@@ -651,6 +721,10 @@ static BOOL SwitchSource(SimCamSourceKind kind, NSString *arg, NSString **errOut
         }
         switch (gActiveSource) {
             case SimCamSourcePlaceholder: StopPlaceholderSource(); break;
+            case SimCamSourceWebcamOnDemand:
+                CancelWebcamDemand();
+                StopWebcamSource();
+                break;
             case SimCamSourceWebcam:      StopWebcamSource(); break;
             case SimCamSourceImage:       StopImageSource(); break;
             case SimCamSourceVideo:       StopVideoSource(); break;
@@ -660,6 +734,7 @@ static BOOL SwitchSource(SimCamSourceKind kind, NSString *arg, NSString **errOut
         gActiveArg = nil;
         switch (kind) {
             case SimCamSourcePlaceholder: StartPlaceholderSource(); ok = YES; break;
+            case SimCamSourceWebcamOnDemand: StartOnDemandSource(arg); ok = YES; break;
             case SimCamSourceWebcam:      ok = StartWebcamSource(arg, &err); break;
             case SimCamSourceImage:       ok = StartImageSource(arg, &err); break;
             case SimCamSourceVideo:       ok = StartVideoSource(arg, &err); break;
@@ -674,6 +749,7 @@ static BOOL SwitchSource(SimCamSourceKind kind, NSString *arg, NSString **errOut
 static SimCamSourceKind ParseSourceName(NSString *name) {
     if ([name isEqualToString:@"placeholder"]) return SimCamSourcePlaceholder;
     if ([name isEqualToString:@"webcam"])      return SimCamSourceWebcam;
+    if ([name isEqualToString:@"webcam-on-demand"]) return SimCamSourceWebcamOnDemand;
     if ([name isEqualToString:@"image"])       return SimCamSourceImage;
     if ([name isEqualToString:@"video"])       return SimCamSourceVideo;
     if ([name isEqualToString:@"none"])        return SimCamSourceNone;
@@ -683,6 +759,7 @@ static NSString *SourceName(SimCamSourceKind k) {
     switch (k) {
         case SimCamSourcePlaceholder: return @"placeholder";
         case SimCamSourceWebcam:      return @"webcam";
+        case SimCamSourceWebcamOnDemand: return @"webcam-on-demand";
         case SimCamSourceImage:       return @"image";
         case SimCamSourceVideo:       return @"video";
         default:                      return @"none";
@@ -698,8 +775,15 @@ static dispatch_semaphore_t gAcceptCancelled;
 
 static NSData *EncodeReply(NSDictionary *dict) {
     NSMutableDictionary *m = dict.mutableCopy;
-    if (!m[@"source"]) m[@"source"] = SourceName(gActiveSource);
-    if (!m[@"arg"] && gActiveArg) m[@"arg"] = gActiveArg;
+    dispatch_sync(gSourceQueue, ^{
+        if (!m[@"source"]) m[@"source"] = SourceName(gActiveSource);
+        if (!m[@"arg"] && gActiveArg) m[@"arg"] = gActiveArg;
+        if (gActiveSource == SimCamSourceWebcamOnDemand) {
+            m[@"webcamRequested"] = @(gDemand.requested);
+            m[@"webcamActive"] = @(gWebcamSession.running);
+            if (gWebcamError) m[@"webcamError"] = gWebcamError;
+        }
+    });
     if (!m[@"mirror"] && gHeader) m[@"mirror"] = MirrorName(gHeader->mirrorMode);
     NSError *e = nil;
     NSData *json = [NSJSONSerialization dataWithJSONObject:m options:0 error:&e];
@@ -902,7 +986,7 @@ static int OpenShm(const char *name) {
     memset(map, 0, size);
     if (!CreateSurfaces()) { close(fd); return -1; }
     gHeader->magic = SIMCAM_SHM_MAGIC;
-    gHeader->version = 2;
+    gHeader->version = 3;
     gHeader->width = gWidth;
     gHeader->height = gHeight;
     gHeader->pixelFormat = SIMCAM_PIXEL_BGRA;
@@ -946,7 +1030,7 @@ int main(int argc, const char *argv[]) {
             else if (!strcmp(a, "--height") && i+1 < argc) gHeight = (uint32_t)atoi(argv[++i]);
             else if (!strcmp(a, "--list")) list = YES;
             else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
-                printf("Usage: %s --shm <name> [--socket <path>] [--source placeholder|webcam|image] [--arg <value>] [--width N --height N]\n"
+                printf("Usage: %s --shm <name> [--socket <path>] [--source placeholder|webcam|webcam-on-demand|image|video] [--arg <value>] [--width N --height N]\n"
                        "       %s --list\n", argv[0], argv[0]);
                 return 0;
             }
@@ -1003,20 +1087,19 @@ int main(int argc, const char *argv[]) {
         // teardown crashes, the name must not stay resolvable forever.
         if (gShmName) shm_unlink(gShmName);
         atomic_store(&gShuttingDown, true);
-        // Join capture on the source queue so an in-flight SwitchSource
-        // finishes before we drop the timer. stopRunning stays on this
-        // thread: AVCaptureSession drains onto the main queue, and calling
-        // it from gSourceQueue while this thread is blocked deadlocks.
-        if (gSourceQueue) {
-            dispatch_sync(gSourceQueue, ^{
-                StopPlaceholderSource();
-                StopVideoSourceWaiting(DISPATCH_TIME_FOREVER);
-            });
-        } else {
+        // An in-flight switch or demand expiry may already be in stopRunning,
+        // which can drain work onto main. Keep servicing it until the source
+        // queue has finished teardown, then release the ring.
+        dispatch_group_t stopped = dispatch_group_create();
+        dispatch_group_async(stopped, gSourceQueue, ^{
+            CancelWebcamDemand();
+            StopWebcamSource();
             StopPlaceholderSource();
             StopVideoSourceWaiting(DISPATCH_TIME_FOREVER);
+        });
+        while (dispatch_group_wait(stopped, DISPATCH_TIME_NOW) != 0) {
+            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
         }
-        StopWebcamSource();
         StopAcceptSource(socketPath);
         ReleaseSurfaces();
         fprintf(stderr, "[serve-sim-camera] stopped\n");

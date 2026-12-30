@@ -14,7 +14,7 @@ import { sleepSync } from "./runtime";
 // record its pid, wait for its control socket, and reap it again. Kept out of
 // index.ts so the spawn contract can be exercised with a stand-in binary.
 
-export type CamSourceKind = "placeholder" | "webcam" | "image" | "video";
+export type CamSourceKind = "placeholder" | "webcam" | "webcam-on-demand" | "image" | "video";
 
 export function clearInjectedBundles(udid: string): void {
   try { unlinkSync(cameraHelperBundlesFile(udid)); } catch {}

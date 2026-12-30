@@ -28,6 +28,7 @@ on:
       - "packages/serve-sim/src/__tests__/type-command-sim.test.ts"
       - "packages/serve-sim/src/__tests__/ui-settings.e2e.test.ts"
       - "packages/serve-sim/src/__tests__/shm-probe.integration.test.ts"
+      - "packages/serve-sim/src/__tests__/camera-on-demand.integration.test.ts"
       - "packages/serve-sim/src/__tests__/duo-renderer.integration.test.ts"
       - "packages/serve-sim/src/__tests__/record-inspect.integration.test.ts"
 

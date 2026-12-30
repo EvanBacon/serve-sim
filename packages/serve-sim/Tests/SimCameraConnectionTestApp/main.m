@@ -68,9 +68,20 @@ static void RunExplicitConnectionCheck(void) {
         return;
     }
 
+    AVCaptureInputPort *videoPort = nil;
+    for (AVCaptureInputPort *port in input.ports) {
+        if ([port.mediaType isEqualToString:AVMediaTypeVideo]) videoPort = port;
+    }
+    AVCaptureConnection *videoOnly = videoPort
+        ? [[AVCaptureConnection alloc] initWithInputPorts:@[videoPort] output:output]
+        : nil;
     AVCaptureConnection *connection = [[AVCaptureConnection alloc]
         initWithInputPorts:input.ports
                     output:output];
+    if (videoOnly && !connection) {
+        WriteResult(NO, @"Mixed video and metadata ports broke the photo connection");
+        return;
+    }
     if (!connection || ![session canAddConnection:connection]) {
         WriteResult(NO, @"Could not create or add an explicit fake-input connection");
         return;
@@ -105,6 +116,93 @@ static void RunExplicitConnectionCheck(void) {
     }
 
     WriteResult(YES, @"No connection before addConnection; exact connection exposed after addConnection");
+}
+
+#pragma mark - QR metadata
+
+typedef NS_ENUM(NSInteger, SimCamAutomaticQRPhase) {
+    SimCamAutomaticQRFirstScan = 0,
+    SimCamAutomaticQRWaitingForFlip,
+    SimCamAutomaticQRAfterFlip,
+    SimCamAutomaticQRWaitingAfterNoConnections,
+    SimCamAutomaticQRAfterNoConnectionsFlip,
+};
+
+static AVCaptureSession *qrSession;
+static AVCaptureMetadataOutput *qrOutput;
+static NSUInteger qrCallbacks;
+static BOOL automaticQR;
+static SimCamAutomaticQRPhase automaticQRPhase;
+
+static void ReconnectAutomaticQR(SimCamAutomaticQRPhase nextPhase) {
+    for (AVCaptureInput *remaining in [qrSession.inputs copy]) [qrSession removeInput:remaining];
+    [qrSession addInput:FakeCameraInput(AVCaptureDevicePositionFront)];
+    if (![qrOutput.metadataObjectTypes containsObject:AVMetadataObjectTypeQRCode]) {
+        WriteResult(NO, @"Camera flip lost the QR configuration");
+    }
+    if (![qrOutput connectionWithMediaType:AVMediaTypeMetadataObject]) {
+        WriteResult(NO, @"Camera flip did not restore the metadata connection");
+    }
+    automaticQRPhase = nextPhase;
+}
+
+static void RunQRCheck(id<AVCaptureMetadataOutputObjectsDelegate> delegate, BOOL automatic) {
+    automaticQR = automatic;
+    automaticQRPhase = SimCamAutomaticQRFirstScan;
+    qrCallbacks = 0;
+    qrSession = [AVCaptureSession new];
+    qrSession.sessionPreset = AVCaptureSessionPresetInputPriority;
+    if (![qrSession.sessionPreset isEqualToString:AVCaptureSessionPresetInputPriority]) {
+        WriteResult(NO, @"Input priority was lost before camera setup");
+    }
+    AVCaptureDeviceInput *input = FakeCameraInput(AVCaptureDevicePositionBack);
+    AVCaptureMetadataOutput *output = [AVCaptureMetadataOutput new];
+    qrOutput = output;
+    [output setMetadataObjectsDelegate:delegate queue:dispatch_get_main_queue()];
+    if (automatic) {
+        [qrSession addOutput:output];
+        output.metadataObjectTypes = @[AVMetadataObjectTypeQRCode];
+        [qrSession addInput:input];
+        qrSession.sessionPreset = AVCaptureSessionPresetInputPriority;
+        if (![qrSession.sessionPreset isEqualToString:AVCaptureSessionPresetInputPriority] ||
+            ![output connectionWithMediaType:AVMediaTypeMetadataObject]) {
+            WriteResult(NO, @"Missing input priority or automatic metadata connection");
+        }
+        [qrSession startRunning];
+        return;
+    }
+    AVCaptureInputPort *metadata = nil;
+    for (AVCaptureInputPort *port in input.ports) {
+        if ([port.mediaType isEqualToString:AVMediaTypeMetadataObject]) metadata = port;
+    }
+    if (!metadata) WriteResult(NO, @"Missing camera metadata port");
+
+    [qrSession addInputWithNoConnections:input];
+    [qrSession addOutputWithNoConnections:output];
+    if (![output.availableMetadataObjectTypes containsObject:AVMetadataObjectTypeQRCode]) {
+        WriteResult(NO, @"QR is not available on the attached output");
+    }
+    output.metadataObjectTypes = @[AVMetadataObjectTypeQRCode];
+    AVCaptureConnection *connection = [[AVCaptureConnection alloc] initWithInputPorts:@[metadata] output:output];
+    if (![qrSession canAddConnection:connection]) WriteResult(NO, @"Could not connect the metadata port");
+    [qrSession addConnection:connection];
+    [qrSession startRunning];
+}
+
+// Keep the process foregrounded after dropping a running session so the host
+// can distinguish deallocation from expiry on process exit.
+static void RunDemandCheck(void) {
+    __block AVCaptureSession *session = [AVCaptureSession new];
+    [session addInput:FakeCameraInput(AVCaptureDevicePositionBack)];
+    [session startRunning];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        // Longer than the helper's demand expiry, without blocking its queue.
+        [NSThread sleepForTimeInterval:1.5];
+        session = nil;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            WriteResult(YES, @"Released the running session without stopRunning");
+        });
+    });
 }
 
 #pragma mark - Teardown
@@ -171,6 +269,14 @@ static BOOL ExerciseAutomaticOutputTeardown(
             *message = @"Automatic outputs did not each expose one connection";
             return NO;
         }
+        if (![metadataOutput connectionWithMediaType:AVMediaTypeMetadataObject] ||
+            [metadataOutput connectionWithMediaType:AVMediaTypeVideo] ||
+            ![videoOutput connectionWithMediaType:AVMediaTypeVideo] ||
+            [videoOutput connectionWithMediaType:AVMediaTypeMetadataObject]) {
+            *message = @"Automatic connections did not separate metadata and video ports";
+            return NO;
+        }
+        metadataOutput.metadataObjectTypes = @[AVMetadataObjectTypeQRCode];
 
         [session startRunning];
         [session stopRunning];
@@ -980,6 +1086,66 @@ static void RunFormatDescription(void) {
 
 @implementation SimCameraConnectionTestDelegate
 
+- (void)captureOutput:(AVCaptureOutput *)output
+    didOutputMetadataObjects:(NSArray<AVMetadataObject *> *)objects
+              fromConnection:(AVCaptureConnection *)connection {
+    AVMetadataMachineReadableCodeObject *code = (AVMetadataMachineReadableCodeObject *)objects.firstObject;
+    if (![NSThread isMainThread] || [output connectionWithMediaType:AVMediaTypeMetadataObject] != connection ||
+        ![code isKindOfClass:AVMetadataMachineReadableCodeObject.class] ||
+        ![code.type isEqualToString:AVMetadataObjectTypeQRCode] || ![code.stringValue isEqualToString:@"serve-sim-qr"] ||
+        code.corners.count != 4 || !CGRectContainsPoint(code.bounds, CGPointMake(0.5, 0.5)) ||
+        !CGRectContainsRect(CGRectMake(0, 0, 1, 1), code.bounds)) {
+        WriteResult(NO, @"Unexpected QR callback, payload, or normalized geometry");
+    }
+    AVCaptureMetadataOutput *metadata = (AVCaptureMetadataOutput *)output;
+    qrCallbacks++;
+    if (automaticQR) {
+        if (automaticQRPhase == SimCamAutomaticQRWaitingForFlip ||
+            automaticQRPhase == SimCamAutomaticQRWaitingAfterNoConnections) {
+            WriteResult(NO, @"QR callback arrived after the metadata connection was removed");
+        }
+        if (automaticQRPhase == SimCamAutomaticQRFirstScan) {
+            AVCaptureInput *old = qrSession.inputs.firstObject;
+            [qrSession removeInput:old];
+            if ([metadata connectionWithMediaType:AVMediaTypeMetadataObject]) {
+                WriteResult(NO, @"Removed input left a metadata connection");
+            }
+            if (![metadata.metadataObjectTypes containsObject:AVMetadataObjectTypeQRCode]) {
+                WriteResult(NO, @"Removing the camera input lost the QR configuration");
+            }
+            automaticQRPhase = SimCamAutomaticQRWaitingForFlip;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                ReconnectAutomaticQR(SimCamAutomaticQRAfterFlip);
+            });
+            return;
+        }
+        if (automaticQRPhase == SimCamAutomaticQRAfterFlip) {
+            AVCaptureInput *connected = qrSession.inputs.firstObject;
+            // Keep the output attached while removing its actual connection.
+            [qrSession addInputWithNoConnections:FakeCameraInput(AVCaptureDevicePositionBack)];
+            [qrSession removeInput:connected];
+            if ([metadata connectionWithMediaType:AVMediaTypeMetadataObject]) {
+                WriteResult(NO, @"Removed input left a metadata connection");
+            }
+            automaticQRPhase = SimCamAutomaticQRWaitingAfterNoConnections;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                ReconnectAutomaticQR(SimCamAutomaticQRAfterNoConnectionsFlip);
+            });
+            return;
+        }
+        if (automaticQRPhase != SimCamAutomaticQRAfterNoConnectionsFlip) return;
+    }
+    __weak AVMetadataObject *lastCode = code;
+    metadata.metadataObjectTypes = @[];
+    if (metadata.metadataObjectTypes.count) WriteResult(NO, @"Clearing metadata types left QR enabled");
+    [qrSession removeOutput:metadata];
+    [qrSession stopRunning];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (lastCode) WriteResult(NO, @"QR object was not released after the callback");
+        WriteResult(YES, @"Decoded and released QR objects through the metadata delegate");
+    });
+}
+
 - (BOOL)application:(UIApplication *)application
     didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     (void)application;
@@ -989,6 +1155,9 @@ static void RunFormatDescription(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             if ([mode isEqualToString:@"graph"]) RunExplicitConnectionCheck();
+            else if ([mode isEqualToString:@"qr-metadata"]) RunQRCheck(self, NO);
+            else if ([mode isEqualToString:@"qr-automatic"]) RunQRCheck(self, YES);
+            else if ([mode isEqualToString:@"webcam-demand"]) RunDemandCheck();
             else if ([mode isEqualToString:@"teardown"]) RunTeardownCheck(self);
             else if ([mode isEqualToString:@"automatic-recording"]) RunAutomaticConnectionsRecording();
             else if ([mode isEqualToString:@"manual-recording"]) RunManualConnectionsRecording();

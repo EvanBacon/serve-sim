@@ -27,6 +27,7 @@ export const SIM_SHUTDOWN_E2E_TEST_FILE =
 
 export const DARWIN_INTEGRATION_TEST_FILES = [
   "packages/serve-sim/src/__tests__/shm-probe.integration.test.ts",
+  "packages/serve-sim/src/__tests__/camera-on-demand.integration.test.ts",
   "packages/serve-sim/src/__tests__/duo-renderer.integration.test.ts",
   "packages/serve-sim/src/__tests__/record-inspect.integration.test.ts",
 ] as const;

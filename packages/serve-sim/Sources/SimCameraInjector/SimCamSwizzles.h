@@ -3,9 +3,14 @@
 #import <AVFoundation/AVFoundation.h>
 
 void SimCamInstallSwizzles(void);
+void SimCamInstallQR(void);
+void SimCamRefreshQR(AVCaptureOutput *output);
+void SimCamStopQR(AVCaptureOutput *output);
+void SimCamRemoveQR(AVCaptureOutput *output);
 
 // Shared with the other swizzle files.
 BOOL SimCamOutputAttachedToFakeSession(AVCaptureOutput *output);
+AVCaptureSession *SimCamOutputOwner(AVCaptureOutput *output);
 AVCaptureSession *SimCamFakeSessionForOutput(AVCaptureOutput *output);
 NSArray<AVCaptureConnection *> *SimCamConnectionsForOutput(AVCaptureOutput *output);
 BOOL SimCamConnectionCarries(AVCaptureConnection *connection, AVMediaType mediaType);
