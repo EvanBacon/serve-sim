@@ -49,6 +49,13 @@ describe("simulator actions toolbar layout", () => {
     expect(clientTsx).toContain("PHONE_ACTIONS_PILL_STYLE");
   });
 
+  test("on touch tablets the record button can still grow for its timer", () => {
+    const fixed = globalCss.indexOf("width: 44px;");
+    const record = globalCss.search(/\[data-simulator-toolbar\] button\.serve-sim-record-btn \{\s*width: auto;/);
+    // Same specificity as the fixed width, so it has to come later.
+    expect(record).toBeGreaterThan(fixed);
+  });
+
   test("the inspect button never shrinks out of round", () => {
     const ax = clientTsx.slice(clientTsx.indexOf('aria-label="Accessibility overlay"'));
     expect(ax.slice(0, 200)).toContain("flexShrink: 0");

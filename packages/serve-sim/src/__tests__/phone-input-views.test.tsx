@@ -6,7 +6,7 @@ import { DuoThreeDView } from "../client/components/duo-three-d-view";
 import { ImmersiveControls } from "../client/components/immersive-controls";
 import { PhoneKeyboardButton, PhoneKeyboardField, usePhoneKeyboard } from "../client/components/phone-keyboard";
 import type { MultiTouch, SingleTouch } from "../client/utils/touch-contacts";
-import type { TextEdit } from "../client/utils/phone-keyboard";
+import { FIELD_PADDING } from "../client/utils/phone-keyboard";
 
 const GLOBALS = ["window", "document", "navigator", "location", "HTMLElement", "Element", "Node"] as const;
 const originalFetch = globalThis.fetch;
@@ -64,14 +64,17 @@ test("a two-finger drag on the 3D Duo, one pointer event per finger, moves both 
 });
 
 describe("phone keyboard button", () => {
-  const edits: TextEdit[] = [];
-  const onEdit = (edit: TextEdit) => { edits.push(edit); };
+  const keysDown: number[] = [];
+  const input = {
+    sendKey: (type: string, usage: number) => { if (type === "down") keysDown.push(usage); },
+    paste: async () => false,
+  };
   function Harness() {
-    const keyboard = usePhoneKeyboard(onEdit);
+    const keyboard = usePhoneKeyboard(input);
     return <><PhoneKeyboardButton keyboard={keyboard} /><PhoneKeyboardField keyboard={keyboard} /></>;
   }
   beforeEach(async () => {
-    edits.length = 0;
+    keysDown.length = 0;
     await render(<Harness />);
   });
   const button = () => container.querySelector("button")!;
@@ -100,12 +103,62 @@ describe("phone keyboard button", () => {
       field().value += "A";
       field().dispatchEvent(new dom.InputEvent("input", { bubbles: true }) as never);
     });
-    expect(edits).toEqual([{ deletes: 0, insert: "A" }]);
+    expect(keysDown).toEqual([0xe1, 0x04]);
+  });
+
+  test("the caret cannot be moved into the padding", async () => {
+    await act(async () => { button().click(); });
+    const end = FIELD_PADDING.length;
+    expect(field().selectionStart).toBe(end);
+    field().setSelectionRange(3, 3);
+    document.dispatchEvent(new dom.Event("selectionchange") as never);
+    expect([field().selectionStart, field().selectionEnd]).toEqual([end, end]);
+    field().value += "hi";
+    field().setSelectionRange(0, end + 2);
+    document.dispatchEvent(new dom.Event("selectionchange") as never);
+    expect([field().selectionStart, field().selectionEnd]).toEqual([end, end + 2]);
+  });
+
+  test("a failed paste clears the field", async () => {
+    await act(async () => { button().click(); });
+    await act(async () => {
+      field().value += "é";
+      field().dispatchEvent(new dom.InputEvent("input", { bubbles: true }) as never);
+      await Bun.sleep(5);
+    });
+    expect(field().value).toBe(FIELD_PADDING);
+    expect(keysDown).toEqual([]);
+  });
+
+  test("its state is announced once, by the label", async () => {
+    await act(async () => { button().click(); });
+    expect(button().getAttribute("aria-label")).toBe("Hide keyboard");
+    expect(button().hasAttribute("aria-pressed")).toBe(false);
+  });
+
+  test("Android's Back, which hides the keyboard but keeps the focus, closes it here too", async () => {
+    const viewport = Object.assign(new dom.EventTarget(), { width: 400, height: 800 });
+    Object.defineProperty(dom, "visualViewport", { value: viewport, configurable: true });
+    const resize = (width: number, height: number) => act(async () => {
+      Object.assign(viewport, { width, height });
+      viewport.dispatchEvent(new dom.Event("resize"));
+    });
+    await act(async () => { button().click(); });
+    const label = () => button().getAttribute("aria-label");
+    await resize(400, 450);
+    // A browser toolbar sliding away, then turning the phone, are not the keyboard closing.
+    await resize(400, 506);
+    await resize(800, 180);
+    await resize(400, 450);
+    expect(label()).toBe("Hide keyboard");
+    await resize(400, 800);
+    expect(label()).toBe("Show keyboard");
+    expect(document.activeElement === field()).toBe(false);
   });
 
   test("fullscreen has it too, lifted above the keyboard", async () => {
     function Fullscreen() {
-      const keyboard = usePhoneKeyboard(onEdit);
+      const keyboard = usePhoneKeyboard(input);
       return <>
         <ImmersiveControls placement="below" keyboard={{ ...keyboard, height: keyboard.open ? 400 : null }} onExit={() => {}} />
         <PhoneKeyboardField keyboard={keyboard} />

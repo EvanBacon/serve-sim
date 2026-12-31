@@ -10,6 +10,8 @@ function phone() {
   let field = FIELD_PADDING;
   let text = "";
   let shift = false;
+  let pasteFails = false;
+  let failures = 0;
   const pasted: string[] = [];
   const sender = createEditSender({
     sendKey(type, usage) {
@@ -18,11 +20,14 @@ function phone() {
       else if (usage === BACKSPACE) text = [...text].slice(0, -1).join("");
       else text += Object.entries(US_KEYBOARD_MAP).find(([, key]) => key.usage === usage && key.shift === shift)![0];
     },
-    async paste(value) {
+    async paste(value, isCurrent) {
       await Bun.sleep(5);
+      if (pasteFails || !isCurrent()) return false;
       pasted.push(value);
       text += value;
+      return true;
     },
+    onPasteFailed() { failures++; field = mirror.reset(); },
   });
   const mirror = new FieldMirror(sender.edit);
   return {
@@ -31,8 +36,15 @@ function phone() {
       field = mirror.update(FIELD_PADDING + change(field.slice(FIELD_PADDING.length)), composing);
     },
     /** Backspace in a field where nothing is typed eats the padding. */
-    backspaceEmpty() { field = mirror.update(field.slice(0, -1)); },
-    caretMoved() { field = mirror.reset(); },
+    backspaceEmpty(composing = false) { field = mirror.update(field.slice(0, -1), composing); },
+    replaceAll(value: string) { field = mirror.update(value); },
+    /** Types with the caret at `offset` in the whole field, padding included. */
+    insertAt(offset: number, value: string, composing = false) {
+      field = mirror.update(field.slice(0, offset) + value + field.slice(offset), composing);
+    },
+    caretMoved() { sender.cancel(); field = mirror.reset(); },
+    failPastes(fails: boolean) { pasteFails = fails; },
+    get failures() { return failures; },
     paste: sender.paste,
     get field() { return field; },
     get text() { return text; },
@@ -119,6 +131,99 @@ describe("phone keyboard", () => {
     const edits: TextEdit[] = [];
     new FieldMirror((edit) => edits.push(edit)).update(`${FIELD_PADDING}“it’s” —`);
     expect(edits).toEqual([{ deletes: 0, insert: "\"it's\" --" }]);
+  });
+
+  test("typing with the caret inside the padding sends only what was typed", () => {
+    for (const offset of [0, 3, FIELD_PADDING.length - 1]) {
+      const empty = phone();
+      empty.preset("old");
+      empty.insertAt(offset, "X");
+      expect(empty.text).toBe("oldX");
+      expect(empty.field).toBe(FIELD_PADDING + "X");
+
+      const typed = phone();
+      typed.preset("old");
+      typed.edit(() => "hi");
+      typed.insertAt(offset, "X");
+      expect(typed.text).toBe("oldXhi");
+      expect(typed.field).toBe(FIELD_PADDING + "Xhi");
+    }
+  });
+
+  test("a word composed inside the padding is sent once it is done", () => {
+    const p = phone();
+    p.insertAt(3, "h", true);
+    p.insertAt(4, "e", true);
+    expect(p.text).toBe("");
+    p.insertAt(5, "y");
+    expect(p.text).toBe("hey");
+  });
+
+  test("replacing everything in the field replaces the typed text only", () => {
+    const p = phone();
+    p.preset("old ");
+    p.edit(() => "one");
+    p.replaceAll("two");
+    expect(p.text).toBe("old two");
+    expect(p.field).toBe(FIELD_PADDING + "two");
+  });
+
+  test("a composition after backspace in an empty field deletes once", () => {
+    const p = phone();
+    p.preset("old");
+    p.backspaceEmpty(true);
+    expect(p.text).toBe("ol");
+    p.insertAt(p.field.length, "h", true);
+    expect(p.text).toBe("olh");
+    p.backspaceEmpty(true);
+    p.backspaceEmpty(true);
+    expect(p.text).toBe("o");
+  });
+
+  test("a word composed after accented text shows as it is typed", async () => {
+    const p = phone();
+    p.edit(() => "café ");
+    await Bun.sleep(20);
+    p.edit(() => "café he", true);
+    expect(p.text).toBe("café he");
+  });
+
+  test("a failed paste drops the edits that build on it, and the next ones work", async () => {
+    const p = phone();
+    p.edit(() => "old");
+    p.failPastes(true);
+    p.edit((typed) => typed + "é");
+    p.edit((typed) => typed.slice(0, -1));
+    p.edit((typed) => typed + "☃");
+    await Bun.sleep(30);
+    expect(p.text).toBe("old");
+    expect(p.field).toBe(FIELD_PADDING);
+    expect(p.failures).toBe(1);
+    p.failPastes(false);
+    p.edit(() => "a");
+    p.edit(() => "aü");
+    expect(p.text).toBe("olda");
+    await Bun.sleep(20);
+    expect(p.text).toBe("oldaü");
+  });
+
+  test("a tap in the simulator drops text still on its way", async () => {
+    const p = phone();
+    p.edit(() => "one");
+    p.edit((typed) => typed + "é");
+    p.edit((typed) => typed + " two");
+    p.paste("☃");
+    // The first paste is being staged by now.
+    await Bun.sleep(1);
+    p.caretMoved();
+    p.edit(() => "new");
+    // Not held up by the dropped paste.
+    expect(p.text).toBe("onenew");
+    p.edit((typed) => typed + "ü");
+    p.edit((typed) => typed + "!");
+    await Bun.sleep(40);
+    expect(p.text).toBe("onenewü!");
+    expect(p.failures).toBe(0);
   });
 
   test("after a tap in the simulator, a correction leaves the old text alone", () => {

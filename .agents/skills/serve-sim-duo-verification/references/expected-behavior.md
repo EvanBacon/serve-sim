@@ -30,9 +30,10 @@ Use [verification.md](verification.md) for historical validation; its earlier
 - [ ] The simulator surface cannot be text-selected or image-dragged by the
   browser. Clicking, dragging, and pinching still reach the simulator.
 
-- [ ] On a phone-sized screen the toolbar shows only home, rotate, fullscreen and
-  the fold poses (plus reload for React Native apps). Fullscreen shows the model
-  alone, with the exit button outside it.
+- [ ] On a phone-sized screen the toolbar shows only home, rotate, keyboard,
+  fullscreen and the fold poses (plus reload for React Native apps). The keyboard
+  button is only on touch screens. Fullscreen shows the model alone, with the exit
+  and keyboard buttons outside it.
 
 ## Folding and rotation
 
