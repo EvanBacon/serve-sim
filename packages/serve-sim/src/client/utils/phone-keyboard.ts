@@ -48,22 +48,24 @@ function characters(text: string): string[] {
     .flatMap((segment) => MARKS_DELETED_ALONE.test(segment) ? [...segment] : [segment]);
 }
 
-const WORD_CHARACTER = /[\p{L}\p{N}\p{M}]/u;
 /** iOS puts a space between pasted text and what is before it, except after these. */
 const PASTE_JOINS = /[\s('"\-/#$[{\p{scx=Han}\p{scx=Hira}\p{scx=Kana}\p{scx=Hang}\p{scx=Bopo}]$/u;
+/** iOS may have turned these into one "…", so how many Backspaces they take is not known. */
+const ELLIPSIS = "...";
 
 /**
  * The simulator's caret is after `before`; the edit that leaves `after` there.
- * An insert that has to be pasted takes the word it continues along, or iOS
- * would put a space between the two.
+ * An insert that has to be pasted takes along what is before it, back to where
+ * iOS adds no space: a space the hidden field does not know about would make
+ * every later edit delete one character too few. It never reaches into "...".
  * @lintignore Exported for tests.
  */
 export function editBetween(before: string, after: string): TextEdit {
   const [from, to] = [characters(before), characters(after)];
   let same = 0;
   while (same < from.length && from[same] === to[same]) same++;
-  if (!isTypeable(to.slice(same).join("")) && same > 0 && WORD_CHARACTER.test(to[same - 1]!)) {
-    while (same > 0 && !PASTE_JOINS.test(to[same - 1]!)) same--;
+  if (!isTypeable(to.slice(same).join(""))) {
+    while (same > 0 && !PASTE_JOINS.test(to[same - 1]!) && to.slice(Math.max(0, same - 3), same).join("") !== ELLIPSIS) same--;
   }
   return { deletes: from.length - same, insert: to.slice(same).join("") };
 }
@@ -123,7 +125,7 @@ export function createEditSender({ sendKey, paste, onPasteFailed, settleMs = PAS
    * Resolves to whether the text was inserted. Must not insert it once `isCurrent()` is false.
    * Calls `beforeInsert()` right before inserting, and only if it does.
    */
-  paste: (text: string, isCurrent: () => boolean, beforeInsert: () => void) => Promise<boolean>;
+  paste: (text: string, isCurrent: () => boolean, beforeInsert: () => boolean) => Promise<boolean>;
   /** The text and the edits waiting behind it were dropped. */
   onPasteFailed: () => void;
   /** How long later edits wait after a paste. */
@@ -139,9 +141,15 @@ export function createEditSender({ sendKey, paste, onPasteFailed, settleMs = PAS
   let queue: Promise<void> = Promise.resolve();
   /** The last edit in the queue, if it is a paste that has not started: the next one can join it. */
   let waiting: TextEdit | null = null;
+  /** Cmd+V went out and iOS may still be pasting. */
+  let settling = false;
   const cancel = () => {
-    batch = { pastes: 0 };
+    const own = batch = { pastes: 0 };
     waiting = null;
+    if (!settling) return;
+    // Too late to drop that paste, and a key sent now would cancel it: its word is already deleted.
+    own.pastes++;
+    queue = queue.then(() => { own.pastes--; });
   };
   const run = (job: () => void) => {
     if (batch.pastes === 0) return job();
@@ -161,15 +169,26 @@ export function createEditSender({ sendKey, paste, onPasteFailed, settleMs = PAS
     queue = queue.then(async () => {
       if (!isCurrent()) return;
       if (waiting === edit) waiting = null;
-      const inserted = await paste(edit.insert, isCurrent, () => backspace(edit.deletes)).catch(() => false);
+      // Everything it would have pasted was deleted again while it waited.
+      if (!edit.insert) {
+        backspace(edit.deletes);
+        own.pastes--;
+        return;
+      }
+      const inserted = await paste(edit.insert, isCurrent, () => {
+        settling = true;
+        backspace(edit.deletes);
+        return true;
+      }).catch(() => false);
       if (inserted) await new Promise((resolve) => setTimeout(resolve, settleMs));
+      settling = false;
       own.pastes--;
       if (inserted || !isCurrent()) return;
       cancel();
       onPasteFailed();
     });
   };
-  /** Pasting takes longer than typing a letter, so letters that wait are pasted together. */
+  /** Pasting takes longer than typing a letter, so edits that wait become one paste. */
   const pasteEdit = ({ deletes, insert }: TextEdit) => {
     if (!waiting) return enqueuePaste(waiting = { deletes, insert });
     const pending = characters(waiting.insert);
@@ -178,7 +197,8 @@ export function createEditSender({ sendKey, paste, onPasteFailed, settleMs = PAS
   };
   return {
     edit({ deletes, insert }) {
-      if (!isTypeable(insert)) return pasteEdit({ deletes, insert });
+      // Some keyboards (Korean) replace a letter with a Backspace and an insert.
+      if (!isTypeable(insert) || (waiting && !insert)) return pasteEdit({ deletes, insert });
       run(() => {
         backspace(deletes);
         keys(textToKeyEvents(insert));

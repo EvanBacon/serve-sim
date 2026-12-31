@@ -128,6 +128,7 @@ import {
 import {
   flushWsMessageQueue,
   sendOrQueueWsMessage,
+  WS_OPEN_READY_STATE,
   type QueuedWsMessage,
 } from "./utils/ws-send-queue";
 
@@ -1028,11 +1029,13 @@ function AppWithConfig({
     return () => { pasteEndpointRef.current = null; };
   }, [pasteboardEndpoint]);
   /** Resolves to whether the text was pasted; not if `isWanted()` is false by the time it could be. */
-  const pasteText = useCallback(async (text: string, isWanted: () => boolean, beforePaste?: () => void) => {
+  const pasteText = useCallback(async (text: string, isWanted: () => boolean, beforePaste?: () => boolean) => {
     const outcome = await stageGuestPasteboard(pasteboardEndpoint, text);
     if (pasteEndpointRef.current !== pasteboardEndpoint || !isWanted()) return false;
     if (outcome.ok) {
-      beforePaste?.();
+      // A closed socket would queue the Backspaces and lose some of them.
+      if (beforePaste && wsRef.current?.readyState !== WS_OPEN_READY_STATE) return false;
+      if (beforePaste && !beforePaste()) return false;
       tapGuestPaste();
     } else toast.error(`Could not paste into the simulator (${outcome.error}).`);
     return outcome.ok;
