@@ -46,6 +46,10 @@ Use [verification.md](verification.md) for historical validation; its earlier
 - [ ] A finger that joins or leaves a touch does not lift the others: fingers
   landing one after the other are one pinch in the guest, not a tap and a pinch.
 - [ ] After a pinch whose first finger lifts first, the next pinch still zooms.
+- [ ] Two fingers dragged together stay one movement in the guest, not one finger at
+  a time: in Maps a vertical two-finger drag tilts, and never pans or spins the map.
+- [ ] On a touch screen, the keyboard button brings up the phone's own keyboard
+  and its typing reaches the simulator.
 - [ ] While the Duo is shut down, touch, buttons, pose, hinge, and rotate
   report failure instead of acking. After the same Duo boots again under a
   server that stayed up, touch and pose work again without a restart: the
