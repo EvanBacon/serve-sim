@@ -1028,11 +1028,13 @@ function AppWithConfig({
     return () => { pasteEndpointRef.current = null; };
   }, [pasteboardEndpoint]);
   /** Resolves to whether the text was pasted; not if `isWanted()` is false by the time it could be. */
-  const pasteText = useCallback(async (text: string, isWanted: () => boolean) => {
+  const pasteText = useCallback(async (text: string, isWanted: () => boolean, beforePaste?: () => void) => {
     const outcome = await stageGuestPasteboard(pasteboardEndpoint, text);
     if (pasteEndpointRef.current !== pasteboardEndpoint || !isWanted()) return false;
-    if (outcome.ok) tapGuestPaste();
-    else toast.error(`Could not paste into the simulator (${outcome.error}).`);
+    if (outcome.ok) {
+      beforePaste?.();
+      tapGuestPaste();
+    } else toast.error(`Could not paste into the simulator (${outcome.error}).`);
     return outcome.ok;
   }, [pasteboardEndpoint, tapGuestPaste]);
   // A phone has no physical keys: its on-screen keyboard edits a hidden field, replayed here.

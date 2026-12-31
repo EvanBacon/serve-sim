@@ -50,7 +50,8 @@ Use [verification.md](verification.md) for historical validation; its earlier
 - [ ] Two fingers dragged together stay one movement in the guest, not one finger at
   a time: in Maps a vertical two-finger drag tilts, and never pans or spins the map.
 - [ ] On a touch screen, the keyboard button brings up the phone's own keyboard
-  and its typing reaches the simulator.
+  and its typing reaches the simulator. Accented and non-Latin letters typed
+  one at a time join the word before them, without a space.
 - [ ] While the Duo is shut down, touch, buttons, pose, hinge, and rotate
   report failure instead of acking. After the same Duo boots again under a
   server that stayed up, touch and pose work again without a restart: the

@@ -5,29 +5,40 @@ import { US_KEYBOARD_MAP } from "../us-keyboard";
 const LEFT_SHIFT = 0xe1;
 const BACKSPACE = 0x2a;
 
-/** A hidden field wired to a simulator text field that understands HID keys. */
+/** For this long after a paste, iOS would drop it if a key arrived. */
+const SETTLE_MS = 5;
+
+/** What iOS was measured to paste after without adding a space (Safari text area, iOS 27). */
+const JOINS = /(^|[\s('"\-/#$[{ぁ-ヿ一-鿿가-힣])$/;
+
+/** A hidden field wired to a simulator text field that understands HID keys and spaces pasted words like iOS. */
 function phone() {
   let field = FIELD_PADDING;
   let text = "";
   let shift = false;
   let pasteFails = false;
   let failures = 0;
+  let pastedAt = -Infinity;
   const pasted: string[] = [];
   const sender = createEditSender({
     sendKey(type, usage) {
+      expect(performance.now() - pastedAt).toBeGreaterThan(SETTLE_MS - 2);
       if (usage === LEFT_SHIFT) shift = type === "down";
       else if (type === "up") return;
       else if (usage === BACKSPACE) text = [...text].slice(0, -1).join("");
       else text += Object.entries(US_KEYBOARD_MAP).find(([, key]) => key.usage === usage && key.shift === shift)![0];
     },
-    async paste(value, isCurrent) {
+    async paste(value, isCurrent, beforeInsert) {
       await Bun.sleep(5);
       if (pasteFails || !isCurrent()) return false;
+      beforeInsert();
+      pastedAt = performance.now();
       pasted.push(value);
-      text += value;
+      text += (JOINS.test(text) ? "" : " ") + value;
       return true;
     },
     onPasteFailed() { failures++; field = mirror.reset(); },
+    settleMs: SETTLE_MS,
   });
   const mirror = new FieldMirror(sender.edit);
   return {
@@ -105,7 +116,7 @@ describe("phone keyboard", () => {
     for (const kana of ["に", "にほ", "にほん"]) p.edit(() => kana, true);
     expect(p.text).toBe("");
     p.edit(() => "日本");
-    await Bun.sleep(20);
+    await Bun.sleep(40);
     expect(p.pasted).toEqual(["日本"]);
   });
 
@@ -113,10 +124,10 @@ describe("phone keyboard", () => {
     const p = phone();
     p.edit(() => "café");
     p.edit((typed) => typed + " ok");
-    p.paste(" ☃");
+    p.paste("☃");
     p.edit((typed) => typed + "!");
     expect(p.text).toBe("");
-    await Bun.sleep(40);
+    await Bun.sleep(80);
     expect(p.text).toBe("café ok ☃!");
     // Back to sending at once.
     p.edit((typed) => typed + "?");
@@ -183,7 +194,7 @@ describe("phone keyboard", () => {
   test("a word composed after accented text shows as it is typed", async () => {
     const p = phone();
     p.edit(() => "café ");
-    await Bun.sleep(20);
+    await Bun.sleep(40);
     p.edit(() => "café he", true);
     expect(p.text).toBe("café he");
   });
@@ -200,11 +211,11 @@ describe("phone keyboard", () => {
     expect(p.field).toBe(FIELD_PADDING);
     expect(p.failures).toBe(1);
     p.failPastes(false);
-    p.edit(() => "a");
-    p.edit(() => "aü");
-    expect(p.text).toBe("olda");
-    await Bun.sleep(20);
-    expect(p.text).toBe("oldaü");
+    p.edit(() => " a");
+    p.edit(() => " aü");
+    expect(p.text).toBe("old a");
+    await Bun.sleep(40);
+    expect(p.text).toBe("old aü");
   });
 
   test("a tap in the simulator drops text still on its way", async () => {
@@ -221,8 +232,9 @@ describe("phone keyboard", () => {
     expect(p.text).toBe("onenew");
     p.edit((typed) => typed + "ü");
     p.edit((typed) => typed + "!");
-    await Bun.sleep(40);
-    expect(p.text).toBe("onenewü!");
+    await Bun.sleep(80);
+    // What is before "new" is unknown here, so iOS still separates the pasted word from it.
+    expect(p.text).toBe("one newü!");
     expect(p.failures).toBe(0);
   });
 
@@ -232,5 +244,102 @@ describe("phone keyboard", () => {
     p.caretMoved();
     p.edit(() => "two");
     expect(p.text).toBe("onetwo");
+  });
+
+  test("a letter the keys cannot type joins the word before it", async () => {
+    for (const [first, then, pasted] of [
+      ["a", "é", "aé"], ["ab", "日本", "ab日本"], ["", "é", "é"], ["go ", "é", "é"], ["x ab", "é", "abé"],
+      ["x (ab", "é", "abé"], ["l'", "é", "é"], ["www.caf", "é", "www.café"], ["日本", "語", "語"], ["a日本", "é", "é"],
+    ] as const) {
+      const p = phone();
+      if (first) p.edit(() => first);
+      await Bun.sleep(20);
+      p.edit((typed) => typed + then);
+      await Bun.sleep(20);
+      expect(p.text).toBe(first + then);
+      expect(p.pasted.at(-1)).toBe(pasted);
+    }
+  });
+
+  test("letter by letter, then backspace and autocorrect", async () => {
+    const p = phone();
+    for (const char of "un éàü né") p.edit((typed) => typed + char);
+    p.edit((typed) => typed.slice(0, -1));
+    p.edit((typed) => typed + "on");
+    await Bun.sleep(150);
+    expect(p.text).toBe("un éàü non");
+    p.edit(() => "un éàü noël ");
+    p.edit((typed) => typed + "x");
+    await Bun.sleep(40);
+    expect(p.text).toBe("un éàü noël x");
+    p.edit(() => "un éà");
+    await Bun.sleep(40);
+    expect(p.text).toBe("un éà");
+  });
+
+  test("a word whose paste fails or is dropped stays as it was", async () => {
+    const p = phone();
+    p.edit(() => "one two");
+    p.failPastes(true);
+    p.edit((typed) => typed + "é");
+    await Bun.sleep(40);
+    expect(p.text).toBe("one two");
+    p.failPastes(false);
+    p.edit(() => " cafe");
+    p.edit(() => " café");
+    await Bun.sleep(1);
+    p.caretMoved();
+    await Bun.sleep(40);
+    expect(p.text).toBe("one two cafe");
+    expect(p.pasted).toEqual([]);
+  });
+
+  test("text before the typed text is not known, so it is left alone", async () => {
+    const p = phone();
+    p.edit(() => "ab");
+    p.caretMoved();
+    p.edit(() => "é");
+    await Bun.sleep(40);
+    expect(p.text).toBe("ab é");
+    p.edit((typed) => typed + "ü");
+    await Bun.sleep(40);
+    expect(p.text).toBe("ab éü");
+  });
+
+  test("after anything but a word, text is pasted as it is", () => {
+    expect(editBetween("hi!", "hi!é")).toEqual({ deletes: 0, insert: "é" });
+    expect(editBetween("ab ", "ab é")).toEqual({ deletes: 0, insert: "é" });
+    // Deletes of the edit itself come first: the word is what is left.
+    expect(editBetween("x cafe.", "x café")).toEqual({ deletes: 5, insert: "café" });
+  });
+
+  test("a vowel sign is deleted on its own where iOS does so", () => {
+    expect(editBetween("กิ", "ก")).toEqual({ deletes: 1, insert: "" });
+    expect(editBetween("नि", "निक")).toEqual({ deletes: 2, insert: "निक" });
+    expect(editBetween("e\u0301", "e\u0301ü")).toEqual({ deletes: 1, insert: "e\u0301ü" });
+  });
+
+  test("letters typed while a paste is under way are pasted together", async () => {
+    const p = phone();
+    p.edit(() => "x");
+    p.edit((typed) => typed + "п");
+    await Bun.sleep(1);
+    for (const char of "риве") p.edit((typed) => typed + char);
+    p.edit((typed) => typed.slice(0, -1));
+    p.edit((typed) => typed + "е");
+    p.edit((typed) => typed + "т");
+    await Bun.sleep(150);
+    expect(p.text).toBe("xпривет");
+    // The Backspace is a key press of its own; what comes after it is pasted together again.
+    expect(p.pasted).toEqual(["xп", "xприве", "xпривет"]);
+  });
+
+  test("text pasted on purpose is not joined to the letters before it", async () => {
+    const p = phone();
+    p.edit(() => "é");
+    p.paste("ü");
+    p.edit(() => "ö");
+    await Bun.sleep(100);
+    expect(p.pasted).toEqual(["é", "ü", "ö"]);
   });
 });

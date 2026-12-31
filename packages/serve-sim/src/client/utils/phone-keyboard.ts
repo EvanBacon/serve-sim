@@ -20,6 +20,9 @@ export const FIELD_PADDING = "\n".repeat(8);
 
 const HID_BACKSPACE = 0x2a;
 
+/** A key that reaches iOS while it still pastes cancels the paste; it took up to 200 ms. */
+const PASTE_SETTLE_MS = 300;
+
 export interface TextEdit {
   /** Characters to delete before the caret, then `insert` is typed. */
   deletes: number;
@@ -35,17 +38,33 @@ const plain = (text: string) => text.replace(/[‘’“”–—… \r]/g, (ch
 
 const isTypeable = (text: string) => [...text].every((char) => char in US_KEYBOARD_MAP);
 
+/** Hebrew to Khmer: here Backspace deletes a vowel sign on its own, not with its letter. */
+const MARKS_DELETED_ALONE = /[\u0530-\u194f]/;
+
 /** What one Backspace deletes: an emoji or accented letter counts once. */
 function characters(text: string): string[] {
   if (isTypeable(text) || typeof Intl.Segmenter !== "function") return [...text];
-  return Array.from(new Intl.Segmenter().segment(text), ({ segment }) => segment);
+  return Array.from(new Intl.Segmenter().segment(text), ({ segment }) => segment)
+    .flatMap((segment) => MARKS_DELETED_ALONE.test(segment) ? [...segment] : [segment]);
 }
 
-/** @lintignore Exported for tests. The simulator's caret is after `before`; the edit that leaves `after` there. */
+const WORD_CHARACTER = /[\p{L}\p{N}\p{M}]/u;
+/** iOS puts a space between pasted text and what is before it, except after these. */
+const PASTE_JOINS = /[\s('"\-/#$[{\p{scx=Han}\p{scx=Hira}\p{scx=Kana}\p{scx=Hang}\p{scx=Bopo}]$/u;
+
+/**
+ * The simulator's caret is after `before`; the edit that leaves `after` there.
+ * An insert that has to be pasted takes the word it continues along, or iOS
+ * would put a space between the two.
+ * @lintignore Exported for tests.
+ */
 export function editBetween(before: string, after: string): TextEdit {
   const [from, to] = [characters(before), characters(after)];
   let same = 0;
   while (same < from.length && from[same] === to[same]) same++;
+  if (!isTypeable(to.slice(same).join("")) && same > 0 && WORD_CHARACTER.test(to[same - 1]!)) {
+    while (same > 0 && !PASTE_JOINS.test(to[same - 1]!)) same--;
+  }
   return { deletes: from.length - same, insert: to.slice(same).join("") };
 }
 
@@ -98,12 +117,17 @@ export class FieldMirror {
  * Sends edits in the order they were made. Keys go out at once; text the US
  * keyboard cannot type is pasted, and later edits wait for that to finish.
  */
-export function createEditSender({ sendKey, paste, onPasteFailed }: {
+export function createEditSender({ sendKey, paste, onPasteFailed, settleMs = PASTE_SETTLE_MS }: {
   sendKey: (type: SimKeyEvent["type"], usage: number) => void;
-  /** Resolves to whether the text was inserted. Must not insert it once `isCurrent()` is false. */
-  paste: (text: string, isCurrent: () => boolean) => Promise<boolean>;
+  /**
+   * Resolves to whether the text was inserted. Must not insert it once `isCurrent()` is false.
+   * Calls `beforeInsert()` right before inserting, and only if it does.
+   */
+  paste: (text: string, isCurrent: () => boolean, beforeInsert: () => void) => Promise<boolean>;
   /** The text and the edits waiting behind it were dropped. */
   onPasteFailed: () => void;
+  /** How long later edits wait after a paste. */
+  settleMs?: number;
 }): {
   edit: (edit: TextEdit) => void;
   paste: (text: string) => void;
@@ -113,35 +137,57 @@ export function createEditSender({ sendKey, paste, onPasteFailed }: {
   /** Replaced to drop everything still queued. */
   let batch = { pastes: 0 };
   let queue: Promise<void> = Promise.resolve();
-  const cancel = () => { batch = { pastes: 0 }; };
+  /** The last edit in the queue, if it is a paste that has not started: the next one can join it. */
+  let waiting: TextEdit | null = null;
+  const cancel = () => {
+    batch = { pastes: 0 };
+    waiting = null;
+  };
   const run = (job: () => void) => {
     if (batch.pastes === 0) return job();
     const own = batch;
+    waiting = null;
     queue = queue.then(() => { if (own === batch) job(); });
   };
-  const enqueuePaste = (text: string) => {
+  const keys = (events: SimKeyEvent[]) => { for (const { type, usage } of events) sendKey(type, usage); };
+  const backspace = (times: number) => {
+    for (let i = 0; i < times; i++) keys([{ type: "down", usage: HID_BACKSPACE }, { type: "up", usage: HID_BACKSPACE }]);
+  };
+  /** `deletes` go out with the paste: one that never happens must not cost the text it replaces. */
+  const enqueuePaste = (edit: TextEdit) => {
     const own = batch;
     const isCurrent = () => own === batch;
     own.pastes++;
     queue = queue.then(async () => {
       if (!isCurrent()) return;
-      const inserted = await paste(text, isCurrent).catch(() => false);
+      if (waiting === edit) waiting = null;
+      const inserted = await paste(edit.insert, isCurrent, () => backspace(edit.deletes)).catch(() => false);
+      if (inserted) await new Promise((resolve) => setTimeout(resolve, settleMs));
       own.pastes--;
       if (inserted || !isCurrent()) return;
       cancel();
       onPasteFailed();
     });
   };
-  const keys = (events: SimKeyEvent[]) => { for (const { type, usage } of events) sendKey(type, usage); };
+  /** Pasting takes longer than typing a letter, so letters that wait are pasted together. */
+  const pasteEdit = ({ deletes, insert }: TextEdit) => {
+    if (!waiting) return enqueuePaste(waiting = { deletes, insert });
+    const pending = characters(waiting.insert);
+    waiting.deletes += Math.max(0, deletes - pending.length);
+    waiting.insert = pending.slice(0, Math.max(0, pending.length - deletes)).join("") + insert;
+  };
   return {
     edit({ deletes, insert }) {
+      if (!isTypeable(insert)) return pasteEdit({ deletes, insert });
       run(() => {
-        for (let i = 0; i < deletes; i++) keys([{ type: "down", usage: HID_BACKSPACE }, { type: "up", usage: HID_BACKSPACE }]);
-        if (isTypeable(insert)) keys(textToKeyEvents(insert));
+        backspace(deletes);
+        keys(textToKeyEvents(insert));
       });
-      if (!isTypeable(insert)) enqueuePaste(insert);
     },
-    paste: enqueuePaste,
+    paste(text) {
+      waiting = null;
+      enqueuePaste({ deletes: 0, insert: text });
+    },
     cancel,
   };
 }
