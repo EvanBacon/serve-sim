@@ -51,31 +51,46 @@ export function editBetween(before: string, after: string): TextEdit {
 
 /** Follows the hidden field and reports each change to it as an edit. */
 export class FieldMirror {
-  private typed = "";
+  /** The field as last reported: what is left of the padding, then the typed text. */
+  private field = FIELD_PADDING;
+  private padding = FIELD_PADDING.length;
 
   constructor(private readonly onEdit: (edit: TextEdit) => void) {}
 
   /** Forget the typed text, e.g. once the simulator's caret has moved. Returns the field's new value. */
   reset(): string {
-    this.typed = "";
-    return FIELD_PADDING;
+    this.padding = FIELD_PADDING.length;
+    return (this.field = FIELD_PADDING);
   }
 
   /** The field changed to `value`. Returns what it should hold now, usually the same. */
   update(value: string, composing = false): string {
-    const intact = value.startsWith(FIELD_PADDING);
-    const typed = plain(intact ? value.slice(FIELD_PADDING.length) : value.replace(/^\n+/, ""));
+    const before = this.field.slice(this.padding);
+    const shorter = Math.min(value.length, this.field.length);
+    let start = 0;
+    while (start < shorter && value[start] === this.field[start]) start++;
+    let end = 0;
+    while (end < shorter - start && value.at(-1 - end) === this.field.at(-1 - end)) end++;
+    // Text inserted inside the padding goes in front of the typed text; the line breaks after it are not input.
+    const insidePadding = start < this.padding && end > before.length;
+    const padding = Math.min(start, this.padding);
+    const typed = insidePadding ? value.slice(start, value.length - end) + before : value.slice(padding);
+
+    const edit = editBetween(plain(before), plain(typed));
     // Letters that compose into others (Japanese, Chinese) are not input yet.
-    if (composing && !isTypeable(typed)) return value;
-    const edit = editBetween(this.typed, typed);
+    if (composing && (insidePadding || !isTypeable(edit.insert))) return value;
     // Backspace with nothing typed here still deletes what the simulator's field holds.
-    if (!intact && this.typed === "") edit.deletes = 1;
-    this.typed = typed;
+    if (padding < this.padding && !before && !typed) edit.deletes = 1;
     if (edit.deletes > 0 || edit.insert) this.onEdit(edit);
-    if (composing) return value;
+    // Rewriting the field would end the composition.
+    if (composing) {
+      this.padding = padding;
+      return (this.field = value);
+    }
     // Return may submit or move to another field, so corrections stop there.
-    if (typed.endsWith("\n")) return this.reset();
-    return intact ? value : FIELD_PADDING + typed;
+    if (plain(typed).endsWith("\n")) return this.reset();
+    this.padding = FIELD_PADDING.length;
+    return (this.field = FIELD_PADDING + typed);
   }
 }
 
@@ -83,19 +98,39 @@ export class FieldMirror {
  * Sends edits in the order they were made. Keys go out at once; text the US
  * keyboard cannot type is pasted, and later edits wait for that to finish.
  */
-export function createEditSender({ sendKey, paste }: {
+export function createEditSender({ sendKey, paste, onPasteFailed }: {
   sendKey: (type: SimKeyEvent["type"], usage: number) => void;
-  paste: (text: string) => Promise<void>;
-}): { edit: (edit: TextEdit) => void; paste: (text: string) => void } {
-  let pastes = 0;
+  /** Resolves to whether the text was inserted. Must not insert it once `isCurrent()` is false. */
+  paste: (text: string, isCurrent: () => boolean) => Promise<boolean>;
+  /** The text and the edits waiting behind it were dropped. */
+  onPasteFailed: () => void;
+}): {
+  edit: (edit: TextEdit) => void;
+  paste: (text: string) => void;
+  /** Drop what has not been sent yet, e.g. once the simulator's caret has moved. */
+  cancel: () => void;
+} {
+  /** Replaced to drop everything still queued. */
+  let batch = { pastes: 0 };
   let queue: Promise<void> = Promise.resolve();
-  const run = (job: () => Promise<void> | void) => {
-    if (pastes === 0) return void job();
-    queue = queue.then(job).catch(() => {});
+  const cancel = () => { batch = { pastes: 0 }; };
+  const run = (job: () => void) => {
+    if (batch.pastes === 0) return job();
+    const own = batch;
+    queue = queue.then(() => { if (own === batch) job(); });
   };
   const enqueuePaste = (text: string) => {
-    pastes++;
-    queue = queue.then(() => paste(text)).catch(() => {}).finally(() => { pastes--; });
+    const own = batch;
+    const isCurrent = () => own === batch;
+    own.pastes++;
+    queue = queue.then(async () => {
+      if (!isCurrent()) return;
+      const inserted = await paste(text, isCurrent).catch(() => false);
+      own.pastes--;
+      if (inserted || !isCurrent()) return;
+      cancel();
+      onPasteFailed();
+    });
   };
   const keys = (events: SimKeyEvent[]) => { for (const { type, usage } of events) sendKey(type, usage); };
   return {
@@ -107,5 +142,6 @@ export function createEditSender({ sendKey, paste }: {
       if (!isTypeable(insert)) enqueuePaste(insert);
     },
     paste: enqueuePaste,
+    cancel,
   };
 }
