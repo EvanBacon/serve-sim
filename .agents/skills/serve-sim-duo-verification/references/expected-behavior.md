@@ -52,7 +52,7 @@ Use [verification.md](verification.md) for historical validation; its earlier
 - [ ] On a touch screen, the keyboard button brings up the phone's own keyboard
   and its typing reaches the simulator. Accented and non-Latin letters typed
   one at a time join the text before them, without a space, also after
-  punctuation or an emoji ("hi!été", "👍👍👍"). After "..." iOS adds a space.
+  punctuation or an emoji ("hi!été", "👍👍👍"). After "..." iOS adds a space. If the simulator autocorrects or rewrites the punctuation, the result can still be wrong.
 - [ ] While the Duo is shut down, touch, buttons, pose, hinge, and rotate
   report failure instead of acking. After the same Duo boots again under a
   server that stayed up, touch and pose work again without a restart: the

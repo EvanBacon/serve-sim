@@ -31,7 +31,7 @@ function phone() {
     async paste(value, isCurrent, beforeInsert) {
       await Bun.sleep(5);
       if (pasteFails || !isCurrent()) return false;
-      if (!beforeInsert()) return false;
+      if (!(await beforeInsert())) return false;
       pastedAt = performance.now();
       pasted.push(value);
       text += (JOINS.test(text) ? "" : " ") + value;
@@ -39,6 +39,7 @@ function phone() {
     },
     onPasteFailed() { failures++; field = mirror.reset(); },
     settleMs: SETTLE_MS,
+    backspaceGapMs: 1,
   });
   const mirror = new FieldMirror(sender.edit);
   return {
@@ -383,6 +384,32 @@ describe("phone keyboard", () => {
     expect(p.failures).toBe(0);
     p.edit((typed) => typed + "!");
     expect(p.text).toBe("abd!");
+  });
+
+  test("the first of several Backspaces before a paste gets a head start, and a tap then stops the rest", async () => {
+    for (const tapped of [false, true]) {
+      const log: string[] = [];
+      const sender = createEditSender({
+        sendKey: (type, usage) => { if (type === "down") log.push(usage === BACKSPACE ? "del" : "key"); },
+        async paste(text, _isCurrent, beforeInsert) {
+          const go = await beforeInsert();
+          if (go) log.push(text);
+          return go;
+        },
+        onPasteFailed: () => log.push("failed"),
+        settleMs: 1,
+        backspaceGapMs: 20,
+      });
+      sender.edit({ deletes: 3, insert: "hi!é" });
+      await Bun.sleep(5);
+      expect(log).toEqual(["del"]);
+      if (tapped) {
+        sender.cancel();
+        sender.edit({ deletes: 0, insert: "x" });
+      }
+      await Bun.sleep(40);
+      expect(log).toEqual(tapped ? ["del", "key"] : ["del", "del", "del", "hi!é"]);
+    }
   });
 
   test("a key right after a tap does not cancel a paste iOS is still doing", async () => {

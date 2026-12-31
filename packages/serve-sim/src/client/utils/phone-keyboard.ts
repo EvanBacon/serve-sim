@@ -23,6 +23,9 @@ const HID_BACKSPACE = 0x2a;
 /** A key that reaches iOS while it still pastes cancels the paste; it took up to 200 ms. */
 const PASTE_SETTLE_MS = 300;
 
+/** After punctuation, iOS loses one of several Backspaces sent at once. A wait after the first helps; 15 ms was too short. */
+const BACKSPACE_GAP_MS = 80;
+
 export interface TextEdit {
   /** Characters to delete before the caret, then `insert` is typed. */
   deletes: number;
@@ -119,17 +122,19 @@ export class FieldMirror {
  * Sends edits in the order they were made. Keys go out at once; text the US
  * keyboard cannot type is pasted, and later edits wait for that to finish.
  */
-export function createEditSender({ sendKey, paste, onPasteFailed, settleMs = PASTE_SETTLE_MS }: {
+export function createEditSender({ sendKey, paste, onPasteFailed, settleMs = PASTE_SETTLE_MS, backspaceGapMs = BACKSPACE_GAP_MS }: {
   sendKey: (type: SimKeyEvent["type"], usage: number) => void;
   /**
    * Resolves to whether the text was inserted. Must not insert it once `isCurrent()` is false.
-   * Calls `beforeInsert()` right before inserting, and only if it does.
+   * Awaits `beforeInsert()` right before inserting, and inserts only if that resolves to true.
    */
-  paste: (text: string, isCurrent: () => boolean, beforeInsert: () => boolean) => Promise<boolean>;
+  paste: (text: string, isCurrent: () => boolean, beforeInsert: () => Promise<boolean>) => Promise<boolean>;
   /** The text and the edits waiting behind it were dropped. */
   onPasteFailed: () => void;
   /** How long later edits wait after a paste. */
   settleMs?: number;
+  /** How long to wait after the first of several Backspaces that make room for a paste. */
+  backspaceGapMs?: number;
 }): {
   edit: (edit: TextEdit) => void;
   paste: (text: string) => void;
@@ -165,21 +170,26 @@ export function createEditSender({ sendKey, paste, onPasteFailed, settleMs = PAS
   const enqueuePaste = (edit: TextEdit) => {
     const own = batch;
     const isCurrent = () => own === batch;
+    /** Resolves to false if the caret moved meanwhile: the other Backspaces would delete elsewhere. */
+    const makeRoom = async () => {
+      backspace(Math.min(edit.deletes, 1));
+      if (edit.deletes <= 1) return true;
+      await new Promise((resolve) => setTimeout(resolve, backspaceGapMs));
+      if (!isCurrent()) return false;
+      backspace(edit.deletes - 1);
+      return true;
+    };
     own.pastes++;
     queue = queue.then(async () => {
       if (!isCurrent()) return;
       if (waiting === edit) waiting = null;
       // Everything it would have pasted was deleted again while it waited.
       if (!edit.insert) {
-        backspace(edit.deletes);
+        await makeRoom();
         own.pastes--;
         return;
       }
-      const inserted = await paste(edit.insert, isCurrent, () => {
-        settling = true;
-        backspace(edit.deletes);
-        return true;
-      }).catch(() => false);
+      const inserted = await paste(edit.insert, isCurrent, async () => settling = await makeRoom()).catch(() => false);
       if (inserted) await new Promise((resolve) => setTimeout(resolve, settleMs));
       settling = false;
       own.pastes--;

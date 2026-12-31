@@ -1029,13 +1029,16 @@ function AppWithConfig({
     return () => { pasteEndpointRef.current = null; };
   }, [pasteboardEndpoint]);
   /** Resolves to whether the text was pasted; not if `isWanted()` is false by the time it could be. */
-  const pasteText = useCallback(async (text: string, isWanted: () => boolean, beforePaste?: () => boolean) => {
+  const pasteText = useCallback(async (text: string, isWanted: () => boolean, beforePaste?: () => Promise<boolean>) => {
     const outcome = await stageGuestPasteboard(pasteboardEndpoint, text);
     if (pasteEndpointRef.current !== pasteboardEndpoint || !isWanted()) return false;
     if (outcome.ok) {
       // A closed socket would queue the Backspaces and lose some of them.
-      if (beforePaste && wsRef.current?.readyState !== WS_OPEN_READY_STATE) return false;
-      if (beforePaste && !beforePaste()) return false;
+      if (beforePaste && wsRef.current?.readyState !== WS_OPEN_READY_STATE) {
+        toast.error("Could not paste into the simulator (not connected).");
+        return false;
+      }
+      if (beforePaste && !(await beforePaste())) return false;
       tapGuestPaste();
     } else toast.error(`Could not paste into the simulator (${outcome.error}).`);
     return outcome.ok;
