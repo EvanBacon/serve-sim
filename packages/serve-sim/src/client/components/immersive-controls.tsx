@@ -33,7 +33,6 @@ export function ImmersiveControls({ placement, keyboard, onExit, containerRef }:
           onClick={keyboard.toggle}
           className={BUTTON_CLASS}
           aria-label={keyboardLabel}
-          aria-pressed={keyboard.open}
           title={keyboardLabel}
         >
           <Keyboard size={18} strokeWidth={2} color={keyboard.open ? "#fff" : undefined} />

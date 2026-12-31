@@ -5,7 +5,6 @@ import { createRoot } from "react-dom/client";
 import {
   useCallback,
   useEffect,
-  useMemo,
   useReducer,
   useRef,
   useState,
@@ -88,7 +87,6 @@ import { fileExtension } from "./utils/drop";
 import { hostAction, noHostShell, openHostEventStream } from "./utils/exec";
 import { hidUsageForCode } from "./utils/hid";
 import { requestMetroReload } from "./utils/metro-reload-request";
-import { createEditSender } from "./utils/phone-keyboard";
 import { PASTE_EVENT_GRACE_MS, PASTE_KEY_EVENTS, isPasteShortcut, stageGuestPasteboard } from "./utils/paste-bridge";
 import { canReloadApp, reloadAction } from "./utils/reload-action";
 import {
@@ -1029,23 +1027,26 @@ function AppWithConfig({
     pasteEndpointRef.current = pasteboardEndpoint;
     return () => { pasteEndpointRef.current = null; };
   }, [pasteboardEndpoint]);
-  const pasteText = useCallback(async (text: string) => {
+  /** Resolves to whether the text was pasted; not if `isWanted()` is false by the time it could be. */
+  const pasteText = useCallback(async (text: string, isWanted: () => boolean) => {
     const outcome = await stageGuestPasteboard(pasteboardEndpoint, text);
-    if (pasteEndpointRef.current !== pasteboardEndpoint || !simFocusedRef.current) return;
+    if (pasteEndpointRef.current !== pasteboardEndpoint || !isWanted()) return false;
     if (outcome.ok) tapGuestPaste();
     else toast.error(`Could not paste into the simulator (${outcome.error}).`);
+    return outcome.ok;
   }, [pasteboardEndpoint, tapGuestPaste]);
   // A phone has no physical keys: its on-screen keyboard edits a hidden field, replayed here.
-  const phoneInput = useMemo(() => createEditSender({ sendKey, paste: pasteText }), [sendKey, pasteText]);
-  const phoneKeyboard = usePhoneKeyboard(phoneInput.edit);
-  const { field: phoneField, caretMoved: phoneCaretMoved } = phoneKeyboard;
+  const phoneKeyboard = usePhoneKeyboard({ sendKey, paste: pasteText });
+  const { field: phoneField, caretMoved: phoneCaretMoved, paste: phonePaste } = phoneKeyboard;
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
       const inSim = !!simContainerRef.current?.contains(target);
-      // A tap in the simulator leaves the phone's keyboard up, but may move the caret.
-      if (inSim && phoneField.current && document.activeElement === phoneField.current) phoneCaretMoved();
-      else if (inSim) releaseFocusToSim(document);
+      if (inSim) {
+        phoneCaretMoved();
+        // Leaves the phone's keyboard up.
+        if (!phoneField.current || document.activeElement !== phoneField.current) releaseFocusToSim(document);
+      }
       const inside =
         inSim ||
         (!!simActionsRef.current?.contains(target) && !isFormControlTarget(target));
@@ -1057,7 +1058,8 @@ function AppWithConfig({
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const fromPhone = e.target != null && e.target === phoneField.current;
-      if (!simFocusedRef.current || (isFormControlTarget(e.target) && !fromPhone)) return;
+      // The phone's field types into the simulator whenever it has the focus.
+      if (!fromPhone && (!simFocusedRef.current || isFormControlTarget(e.target))) return;
       if (pendingPasteRef.current) clearTimeout(pendingPasteRef.current);
       pendingPasteRef.current = null;
       const text = e.clipboardData?.getData("text/plain") ?? "";
@@ -1066,17 +1068,15 @@ function AppWithConfig({
         tapGuestPaste();
         return;
       }
-      if (fromPhone) {
-        phoneCaretMoved();
-        phoneInput.paste(text);
-      } else void pasteText(text);
+      if (fromPhone) phonePaste(text);
+      else void pasteText(text, () => simFocusedRef.current);
     };
     window.addEventListener("paste", onPaste);
     return () => {
       window.removeEventListener("paste", onPaste);
       if (pendingPasteRef.current) clearTimeout(pendingPasteRef.current);
     };
-  }, [pasteText, tapGuestPaste, phoneInput, phoneCaretMoved, phoneField]);
+  }, [pasteText, tapGuestPaste, phonePaste, phoneField]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent, type: "down" | "up") => {

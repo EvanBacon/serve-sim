@@ -394,6 +394,10 @@ details.lem-section > summary:hover .lem-chevron {
     min-width: 44px;
     min-height: 44px;
   }
+  /* Grows for the elapsed time while recording. */
+  [data-simulator-toolbar] button.serve-sim-record-btn {
+    width: auto;
+  }
   /* Five phone actions (an RN app adds reload) are wider than the narrowest phones. */
   @media (max-width: 349px) {
     [data-simulator-toolbar] button:not([data-simulator-toolbar-title]) {
