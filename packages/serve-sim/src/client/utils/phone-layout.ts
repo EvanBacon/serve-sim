@@ -4,7 +4,7 @@ export const PHONE_QUERY = "(max-width: 600px), (pointer: coarse) and (max-heigh
 /** Space around the device on a phone: page padding, and the actions row with its gap below. */
 export const PHONE_CHROME_HEIGHT = 88;
 const PHONE_SIDE_MARGIN = 12;
-/** Room for the exit button, so it never covers the simulator. */
+/** Room for the fullscreen controls, so they never cover the simulator. */
 export const IMMERSIVE_EXIT_SPACE = 44;
 
 function fitWidth(width: number, height: number, aspectRatio: number): number {
@@ -17,7 +17,7 @@ export function phoneFrameWidth(viewportWidth: number, viewportHeight: number, a
 }
 
 /**
- * Fullscreen: the device fills the viewport. The exit button sits in the side
+ * Fullscreen: the device fills the viewport. The controls sit in the side
  * margin when there is one; otherwise a slim strip is kept below the device.
  */
 export function immersiveLayout(
