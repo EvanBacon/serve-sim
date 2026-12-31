@@ -390,8 +390,19 @@ details.lem-section > summary:hover .lem-chevron {
     overscroll-behavior: contain;
   }
   [data-simulator-toolbar] button:not([data-simulator-toolbar-title]) {
+    width: 44px;
     min-width: 44px;
-    min-height: 40px;
+    min-height: 44px;
+  }
+  /* Grows for the elapsed time while recording. */
+  [data-simulator-toolbar] button.serve-sim-record-btn {
+    width: auto;
+  }
+  /* Five phone actions (an RN app adds reload) are wider than the narrowest phones. */
+  @media (max-width: 349px) {
+    [data-simulator-toolbar] button:not([data-simulator-toolbar-title]) {
+      min-width: 38px;
+    }
   }
   /* Sidebar controls get at least a 44pt target. Where a control should look
      smaller than that, the visible part is a child element. */

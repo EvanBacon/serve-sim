@@ -32,10 +32,10 @@ export const SIM_ACTIONS_PILL_STYLE: CSSProperties = {
 };
 
 /**
- * Slimmer sides, so that at 320px the four phone actions (188px) still fit the
- * one row that `PHONE_CHROME_HEIGHT` reserves.
+ * Slim, so that the 44px phone actions fit the one row that
+ * `PHONE_CHROME_HEIGHT` reserves: five from 350px, four at 320px.
  */
-export const PHONE_ACTIONS_PILL_STYLE: CSSProperties = { ...SIM_ACTIONS_PILL_STYLE, padding: "6px 4px" };
+export const PHONE_ACTIONS_PILL_STYLE: CSSProperties = { ...SIM_ACTIONS_PILL_STYLE, padding: 4 };
 
 /** The buttons inside the pill: wrap (centered) instead of overflowing it. */
 export const SIM_ACTIONS_BUTTONS_STYLE: CSSProperties = {
@@ -44,3 +44,6 @@ export const SIM_ACTIONS_BUTTONS_STYLE: CSSProperties = {
   flexShrink: 1,
   minWidth: 0,
 };
+
+/** A phone has one row for the buttons, so on the narrowest they shrink instead of wrapping. */
+export const PHONE_ACTIONS_BUTTONS_STYLE: CSSProperties = { ...SIM_ACTIONS_BUTTONS_STYLE, flexWrap: "nowrap", gap: 0 };

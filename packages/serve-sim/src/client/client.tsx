@@ -53,7 +53,8 @@ import {
   type CodecPreference,
 } from "./components/stream-settings-tool";
 import { WebKitDevtoolsPanel } from "./components/webkit-devtools-panel";
-import { ImmersiveExitButton } from "./components/immersive-exit-button";
+import { PhoneKeyboardButton, PhoneKeyboardField, usePhoneKeyboard } from "./components/phone-keyboard";
+import { ImmersiveControls } from "./components/immersive-controls";
 import { useImmersive } from "./hooks/use-immersive";
 import { useMediaDrop } from "./hooks/use-media-drop";
 import { useMediaQuery } from "./hooks/use-media-query";
@@ -65,7 +66,7 @@ import { useRecordingToast, useScreenshotToast } from "./hooks/use-screenshot-to
 import { useScreenRecording } from "./hooks/use-screen-recording";
 import { RecordToolbarButton } from "./components/record-toolbar-button";
 import {
-  PHONE_ACTIONS_PILL_STYLE,
+  PHONE_ACTIONS_BUTTONS_STYLE, PHONE_ACTIONS_PILL_STYLE,
   PHONE_ACTIONS_ROW_CLASS,
   SIM_ACTIONS_BUTTONS_STYLE,
   SIM_ACTIONS_PILL_STYLE,
@@ -127,6 +128,7 @@ import {
 import {
   flushWsMessageQueue,
   sendOrQueueWsMessage,
+  WS_OPEN_READY_STATE,
   type QueuedWsMessage,
 } from "./utils/ws-send-queue";
 
@@ -987,20 +989,6 @@ function AppWithConfig({
   simFocusedRef.current = simFocused;
 
   useEffect(() => {
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node;
-      const inSim = !!simContainerRef.current?.contains(target);
-      if (inSim) releaseFocusToSim(document);
-      const inside =
-        inSim ||
-        (!!simActionsRef.current?.contains(target) && !isFormControlTarget(target));
-      setSimFocused(inside);
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    return () => document.removeEventListener("pointerdown", onPointerDown, true);
-  }, []);
-
-  useEffect(() => {
     if (simFocused) return;
     for (const ev of simKeys.releaseAll()) sendWs(0x06, ev);
   }, [simFocused, sendWs, simKeys]);
@@ -1034,10 +1022,52 @@ function AppWithConfig({
       pendingPasteRef.current = null;
     }
   }, [simFocused]);
+  /** The simulator pastes go to; null once this view is gone. */
+  const pasteEndpointRef = useRef<string | null>(null);
   useEffect(() => {
-    let cancelled = false;
+    pasteEndpointRef.current = pasteboardEndpoint;
+    return () => { pasteEndpointRef.current = null; };
+  }, [pasteboardEndpoint]);
+  /** Resolves to whether the text was pasted; not if `isWanted()` is false by the time it could be. */
+  const pasteText = useCallback(async (text: string, isWanted: () => boolean, beforePaste?: () => Promise<boolean>) => {
+    const outcome = await stageGuestPasteboard(pasteboardEndpoint, text);
+    if (pasteEndpointRef.current !== pasteboardEndpoint || !isWanted()) return false;
+    if (outcome.ok) {
+      // A closed socket would queue the Backspaces and lose some of them.
+      if (beforePaste && wsRef.current?.readyState !== WS_OPEN_READY_STATE) {
+        toast.error("Could not paste into the simulator (not connected).");
+        return false;
+      }
+      if (beforePaste && !(await beforePaste())) return false;
+      tapGuestPaste();
+    } else toast.error(`Could not paste into the simulator (${outcome.error}).`);
+    return outcome.ok;
+  }, [pasteboardEndpoint, tapGuestPaste]);
+  // A phone has no physical keys: its on-screen keyboard edits a hidden field, replayed here.
+  const phoneKeyboard = usePhoneKeyboard({ sendKey, paste: pasteText });
+  const { field: phoneField, caretMoved: phoneCaretMoved, paste: phonePaste } = phoneKeyboard;
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      const inSim = !!simContainerRef.current?.contains(target);
+      if (inSim) {
+        phoneCaretMoved();
+        // Leaves the phone's keyboard up.
+        if (!phoneField.current || document.activeElement !== phoneField.current) releaseFocusToSim(document);
+      }
+      const inside =
+        inSim ||
+        (!!simActionsRef.current?.contains(target) && !isFormControlTarget(target));
+      setSimFocused(inside);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  }, [phoneCaretMoved, phoneField]);
+  useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
-      if (!simFocusedRef.current || isFormControlTarget(e.target)) return;
+      const fromPhone = e.target != null && e.target === phoneField.current;
+      // The phone's field types into the simulator whenever it has the focus.
+      if (!fromPhone && (!simFocusedRef.current || isFormControlTarget(e.target))) return;
       if (pendingPasteRef.current) clearTimeout(pendingPasteRef.current);
       pendingPasteRef.current = null;
       const text = e.clipboardData?.getData("text/plain") ?? "";
@@ -1046,19 +1076,15 @@ function AppWithConfig({
         tapGuestPaste();
         return;
       }
-      void stageGuestPasteboard(pasteboardEndpoint, text).then((outcome) => {
-        if (cancelled || !simFocusedRef.current) return;
-        if (outcome.ok) tapGuestPaste();
-        else toast.error(`Could not paste into the simulator (${outcome.error}).`);
-      });
+      if (fromPhone) phonePaste(text);
+      else void pasteText(text, () => simFocusedRef.current);
     };
     window.addEventListener("paste", onPaste);
     return () => {
-      cancelled = true;
       window.removeEventListener("paste", onPaste);
       if (pendingPasteRef.current) clearTimeout(pendingPasteRef.current);
     };
-  }, [pasteboardEndpoint, tapGuestPaste]);
+  }, [pasteText, tapGuestPaste, phonePaste, phoneField]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent, type: "down" | "up") => {
@@ -1164,17 +1190,18 @@ function AppWithConfig({
     : panelOpen
     ? toolsPanelWidth
     : 0;
-  const immersiveFit = immersiveLayout(viewportWidth, viewportHeight, containerAspectRatioValue);
+  const visibleHeight = Math.min(viewportHeight, phoneKeyboard.height ?? viewportHeight);
+  const immersiveFit = immersiveLayout(viewportWidth, visibleHeight, containerAspectRatioValue);
   // Duo never exposes corner-resize — always the largest frame that fits the viewport.
   const simulatorFrameWidth = immersive
     ? immersiveFit.width
     : phone
-    ? phoneFrameWidth(viewportWidth, viewportHeight, containerAspectRatioValue)
-    : foldable
+    ? phoneFrameWidth(viewportWidth, visibleHeight, containerAspectRatioValue)
+    : foldable || phoneKeyboard.height != null
     ? getSimulatorFrameMaxWidth(
         containerDefaultWidth,
         Math.max(240, viewportWidth - (gridOpen ? gridPanelWidth : 0) - rightPanelWidthPx - 96),
-        viewportHeight,
+        visibleHeight,
         containerAspectRatioValue,
       )
     : simulatorResize.width;
@@ -1208,6 +1235,7 @@ function AppWithConfig({
     <div
       className="flex flex-col items-center justify-center h-dvh bg-page gap-3 font-system box-border"
       style={{
+        height: phoneKeyboard.height ?? undefined,
         paddingTop: immersive ? 0 : phone ? 12 : 24,
         paddingBottom: immersive ? (immersiveFit.exit === "below" ? IMMERSIVE_EXIT_SPACE : 0) : phone ? 12 : 24,
         paddingLeft: immersive ? 0 : phone ? 12 : 24 + shiftForLeftPanel,
@@ -1416,7 +1444,7 @@ function AppWithConfig({
                 }
               : phone ? PHONE_ACTIONS_PILL_STYLE : SIM_ACTIONS_PILL_STYLE}
           >
-            <SimulatorToolbar.Actions style={foldable && !phone ? undefined : SIM_ACTIONS_BUTTONS_STYLE}>
+            <SimulatorToolbar.Actions style={foldable && !phone ? undefined : phone && !foldable ? PHONE_ACTIONS_BUTTONS_STYLE : SIM_ACTIONS_BUTTONS_STYLE}>
               {/* Relaunching is a host action, which a phone on a tunnel cannot use. */}
               {canReloadApp(currentApp) && (!phone || currentApp?.isReactNative) && (
                 <SimulatorToolbar.Button
@@ -1451,6 +1479,7 @@ function AppWithConfig({
                 </>
               )}
               <SimulatorToolbar.RotateButton title="Rotate device" />
+              {touchPointer && <PhoneKeyboardButton keyboard={phoneKeyboard} />}
               {(phone || touchPointer) && (
                 <SimulatorToolbar.Button aria-label="Fullscreen" title="Fullscreen" onClick={enterImmersive}>
                   <Maximize2 size={18} strokeWidth={2} />
@@ -1508,7 +1537,8 @@ function AppWithConfig({
           )}
         </div>}
       </div>
-      {immersive && <ImmersiveExitButton placement={immersiveFit.exit} onClick={exitImmersive} />}
+      {touchPointer && <PhoneKeyboardField keyboard={phoneKeyboard} />}
+      {immersive && <ImmersiveControls containerRef={simActionsRef} placement={immersiveFit.exit} keyboard={touchPointer ? phoneKeyboard : undefined} onExit={exitImmersive} />}
 
       {/* The left device sidebar + its rail live in App so they persist across
           stream swaps; AppWithConfig only renders the streaming-specific UI. */}

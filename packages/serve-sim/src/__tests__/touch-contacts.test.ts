@@ -45,6 +45,79 @@ describe("TouchContacts", () => {
     expect(sent.at(-1)!.type).toBe("move");
   });
 
+  test("a two-finger drag reported one finger at a time is sent as one movement", async () => {
+    const { contacts, sent } = setup();
+    contacts.press(1, at(0.4, 0.5), 1);
+    contacts.press(2, at(0.6, 0.5), 2);
+    sent.length = 0;
+    for (let i = 1; i <= 3; i++) {
+      contacts.move([[1, at(0.4, 0.5 - i / 10)]], i * 16);
+      contacts.move([[2, at(0.6, 0.5 - i / 10)]], i * 16 + 1);
+    }
+    expect(sent.map((touch) => (touch as MultiTouch).touches!.map(({ y }) => y))).toEqual([[0.4, 0.4], [0.3, 0.3], [0.2, 0.2]]);
+    expect(sent.map(({ t }) => t)).toEqual([17, 33, 49]);
+    await Bun.sleep(30);
+    expect(sent).toHaveLength(3);
+  });
+
+  // iOS Safari dispatches each finger's touchmove on its own when they reach the
+  // phone separately: in one frame, a frame apart, or later on a busy page.
+  test.each([0, 17, 35])("fingers reported %d ms apart still move together", async (gap) => {
+    const { contacts, sent } = setup();
+    contacts.press(1, at(0.4, 0.5));
+    contacts.press(2, at(0.6, 0.5));
+    sent.length = 0;
+    for (let i = 1; i <= 4; i++) {
+      contacts.move([[1, at(0.4, 0.5 - i / 10)]]);
+      await Bun.sleep(gap);
+      contacts.move([[2, at(0.6, 0.5 - i / 10)]]);
+      await Bun.sleep(gap);
+    }
+    const ys = sent.map((touch) => (touch as MultiTouch).touches!.map(({ y }) => y));
+    expect(ys).toHaveLength(4);
+    expect(ys.every(([a, b]) => a === b)).toBe(true);
+  });
+
+  test("a finger moving beside one that holds still is not held up by it", () => {
+    const { contacts, sent } = setup();
+    contacts.press(1, at(0.4));
+    contacts.press(2, at(0.6));
+    sent.length = 0;
+    for (let i = 1; i <= 4; i++) contacts.move([[2, at(0.6 + i / 100)]], i);
+    // The first one waits: the other finger may be about to move too.
+    expect(sent.map(({ t }) => t)).toEqual([2, 3, 4]);
+    // Once it does, they move together again.
+    contacts.move([[1, at(0.3)]], 5);
+    expect(sent).toHaveLength(3);
+    contacts.move([[2, at(0.7)]], 6);
+    expect(sent.slice(3).map((touch) => [(touch as MultiTouch).x1, (touch as MultiTouch).x2])).toEqual([[0.3, 0.7]]);
+  });
+
+  test("a last move with no other to follow is still sent", async () => {
+    const { contacts, sent } = setup();
+    contacts.press(1, at(0.4));
+    contacts.press(2, at(0.6));
+    sent.length = 0;
+    contacts.move([[2, at(0.7)]]);
+    await Bun.sleep(80);
+    expect(sent.map((touch) => (touch as MultiTouch).x2)).toEqual([0.7]);
+    // The other finger is known to hold still now: a slow drag beside it does not wait each time.
+    contacts.move([[2, at(0.8)]]);
+    expect(sent).toHaveLength(2);
+  });
+
+  test("a move still waiting goes out before the lift, never after it", async () => {
+    const { contacts, sent } = setup();
+    contacts.press(1, at(0.4));
+    contacts.press(2, at(0.6));
+    sent.length = 0;
+    contacts.move([[1, at(0.3)]]);
+    contacts.lift([1]);
+    contacts.lift([2]);
+    await Bun.sleep(30);
+    expect(sent.map((touch) => [(touch as MultiTouch).x1, ids(touch)])).toEqual([[0.3, [1, 2]], [0.6, [2]], [0.6, []]]);
+  });
+
   test("a lift that was never reported is made up", () => {
     const { contacts, sent } = setup();
     contacts.press(1, at(0.4));

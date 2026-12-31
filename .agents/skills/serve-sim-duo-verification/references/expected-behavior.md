@@ -30,9 +30,10 @@ Use [verification.md](verification.md) for historical validation; its earlier
 - [ ] The simulator surface cannot be text-selected or image-dragged by the
   browser. Clicking, dragging, and pinching still reach the simulator.
 
-- [ ] On a phone-sized screen the toolbar shows only home, rotate, fullscreen and
-  the fold poses (plus reload for React Native apps). Fullscreen shows the model
-  alone, with the exit button outside it.
+- [ ] On a phone-sized screen the toolbar shows only home, rotate, keyboard,
+  fullscreen and the fold poses (plus reload for React Native apps). The keyboard
+  button is only on touch screens. Fullscreen shows the model alone, with the exit
+  and keyboard buttons outside it.
 
 ## Folding and rotation
 
@@ -46,6 +47,12 @@ Use [verification.md](verification.md) for historical validation; its earlier
 - [ ] A finger that joins or leaves a touch does not lift the others: fingers
   landing one after the other are one pinch in the guest, not a tap and a pinch.
 - [ ] After a pinch whose first finger lifts first, the next pinch still zooms.
+- [ ] Two fingers dragged together stay one movement in the guest, not one finger at
+  a time: in Maps a vertical two-finger drag tilts, and never pans or spins the map.
+- [ ] On a touch screen, the keyboard button brings up the phone's own keyboard
+  and its typing reaches the simulator. Accented and non-Latin letters typed
+  one at a time join the text before them, without a space, also after
+  punctuation or an emoji ("hi!été", "👍👍👍"). After "..." iOS adds a space. If the simulator autocorrects or rewrites the punctuation, the result can still be wrong.
 - [ ] While the Duo is shut down, touch, buttons, pose, hinge, and rotate
   report failure instead of acking. After the same Duo boots again under a
   server that stayed up, touch and pose work again without a restart: the

@@ -73,7 +73,7 @@ export function DuoThreeDView({ url, projection, onTouch, onMultiTouch, onError,
     return pointOnDuoScreen(projection, (event.clientX - bounds.left) / bounds.width, (event.clientY - bounds.top) / bounds.height);
   };
   const end = (event: React.PointerEvent<HTMLDivElement>) => {
-    contacts.lift([event.pointerId]);
+    contacts.lift([event.pointerId], event.timeStamp);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
   };
   return <div aria-label="Interactive 3D iPhone Duo" className="relative w-full h-full bg-transparent select-none" style={{ touchAction: "none", cursor: "pointer", userSelect: "none", WebkitUserSelect: "none" }}
@@ -83,13 +83,13 @@ export function DuoThreeDView({ url, projection, onTouch, onMultiTouch, onError,
       if (!hit) return;
       event.preventDefault();
       // Only a lone finger can swipe home.
-      contacts.press(event.pointerId, contacts.points.length === 0 ? beginDuoTouch(hit, screenConfig) : hit);
+      contacts.press(event.pointerId, contacts.points.length === 0 ? beginDuoTouch(hit, screenConfig) : hit, event.timeStamp);
       event.currentTarget.setPointerCapture(event.pointerId);
     }}
     onPointerMove={(event) => {
       if (!contacts.get(event.pointerId)) return;
       const hit = point(event);
-      if (hit) contacts.move([[event.pointerId, hit]]);
+      if (hit) contacts.move([[event.pointerId, hit]], event.timeStamp);
     }} onPointerUp={end} onPointerCancel={end}>
     {/* No picture until the first frame: hide the element so a failure shows the reason, not a broken image.
         Keyed so a late load from the previous stream can't count for this one. */}

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  PHONE_ACTIONS_BUTTONS_STYLE,
   PHONE_ACTIONS_PILL_STYLE,
   PHONE_ACTIONS_ROW_CLASS,
   SIM_ACTIONS_BUTTONS_STYLE,
@@ -33,12 +34,26 @@ describe("simulator actions toolbar layout", () => {
     expect(SIM_ACTIONS_BUTTONS_STYLE.minWidth).toBe(0);
   });
 
-  test("four phone actions fit the single reserved row at 320px", () => {
+  test("phone actions are 44px targets that fit the single reserved row", () => {
     const corners = Number(PHONE_ACTIONS_ROW_CLASS.match(/100vw-(\d+)px/)![1]);
-    const side = Number(String(PHONE_ACTIONS_PILL_STYLE.padding).match(/ (\d+)px$/)![1]);
     const border = 1;
-    expect(320 - corners - 2 * (side + border)).toBeGreaterThanOrEqual(4 * 44 + 3 * 4);
+    const room = (viewport: number) => viewport - corners - 2 * (Number(PHONE_ACTIONS_PILL_STYLE.padding) + border);
+    const sizes = globalCss.match(/\[data-simulator-toolbar\] button[^{]*\{[^}]*min-width: (\d+)px;\s*min-height: (\d+)px/)!;
+    expect(sizes.slice(1).map(Number)).toEqual([44, 44]);
+    expect(PHONE_ACTIONS_BUTTONS_STYLE).toMatchObject({ flexWrap: "nowrap", gap: 0 });
+    expect(room(320)).toBeGreaterThanOrEqual(4 * 44);
+    // An RN app adds reload. Only phones narrower than this shrink the buttons.
+    const [, narrow, minWidth] = globalCss.match(/max-width: (\d+)px\) \{\s*\[data-simulator-toolbar\] button[^{]*\{\s*min-width: (\d+)px/)!;
+    expect(room(Number(narrow) + 1)).toBeGreaterThanOrEqual(5 * 44);
+    expect(room(320)).toBeGreaterThanOrEqual(5 * Number(minWidth));
     expect(clientTsx).toContain("PHONE_ACTIONS_PILL_STYLE");
+  });
+
+  test("on touch tablets the record button can still grow for its timer", () => {
+    const fixed = globalCss.indexOf("width: 44px;");
+    const record = globalCss.search(/\[data-simulator-toolbar\] button\.serve-sim-record-btn \{\s*width: auto;/);
+    // Same specificity as the fixed width, so it has to come later.
+    expect(record).toBeGreaterThan(fixed);
   });
 
   test("the inspect button never shrinks out of round", () => {

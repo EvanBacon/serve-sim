@@ -6,6 +6,12 @@
  * one lifts. A finger that joins or leaves must not lift the others: iOS would
  * see a tap and a new gesture, not a pinch (a hand's fingers never land in the
  * same instant).
+ *
+ * Browsers can report one hand movement as an event per finger: pointer events
+ * always do, and so do iOS Safari's touch events when the fingers do not reach
+ * the phone at the very same moment. Sent as they come, the guest sees one
+ * finger hold still while the other moves, over and over: Maps then pans or
+ * spins on a two-finger tilt. So a move waits for the other moving fingers.
  */
 
 export type ContactPoint = { x: number; y: number };
@@ -36,6 +42,12 @@ export type MultiTouch = {
 /** The simulator's digitizer tracks one hand. */
 export const MAX_CONTACTS = 5;
 
+/**
+ * How long a finger's last move waits when nothing follows it. Only a hand that
+ * stops right there sees this: otherwise the next event sends the move.
+ */
+const MOVE_WAIT_MS = 50;
+
 type Contact = ContactPoint & { id: number; edge?: number };
 
 export class TouchContacts {
@@ -43,6 +55,12 @@ export class TouchContacts {
   private readonly contacts = new Map<number, Contact>();
   private multi = false;
   private pair = { x1: 0, y1: 0, x2: 0, y2: 0 };
+  /** Fingers of a multi-touch whose latest move is not sent yet. */
+  private readonly moved = new Set<number>();
+  /** Fingers a move was sent without; nothing waits for these until they move. */
+  private readonly still = new Set<number>();
+  private movedAt?: number;
+  private moveTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly send: {
     single: (touch: SingleTouch) => void;
@@ -60,6 +78,7 @@ export class TouchContacts {
 
   press(key: number, point: ContactPoint & { edge?: number }, t?: number): void {
     if (this.contacts.has(key) || this.contacts.size >= MAX_CONTACTS) return;
+    this.flushMoves();
     const used = new Set([...this.contacts.values()].map((contact) => contact.id));
     let id = 1;
     while (used.has(id)) id++;
@@ -73,22 +92,42 @@ export class TouchContacts {
   }
 
   move(moves: Iterable<readonly [key: number, point: ContactPoint]>, t?: number): void {
-    let moved: Contact | undefined;
-    for (const [key, { x, y }] of moves) {
-      const contact = this.contacts.get(key);
-      if (contact) moved = Object.assign(contact, { x, y });
+    const known = [...moves].filter(([key]) => this.contacts.has(key));
+    if (known.length === 0) return;
+    // Reported again before the others: they are not moving along.
+    const passed = this.multi && known.some(([key]) => this.moved.has(key));
+    for (const [key, { x, y }] of known) {
+      const contact = Object.assign(this.contacts.get(key)!, { x, y });
+      if (!this.multi) this.sendSingle("move", contact, t);
+      else {
+        this.moved.add(key);
+        this.still.delete(key);
+      }
     }
-    if (!moved) return;
-    if (this.multi) this.sendMulti(t);
-    else this.sendSingle("move", moved, t);
+    if (!this.multi) return;
+    this.movedAt = t;
+    if (passed || [...this.contacts.keys()].every((key) => this.moved.has(key) || this.still.has(key))) this.flushMoves();
+    else this.moveTimer ??= setTimeout(() => this.flushMoves(), MOVE_WAIT_MS);
+  }
+
+  private flushMoves(): void {
+    clearTimeout(this.moveTimer);
+    this.moveTimer = undefined;
+    if (this.moved.size === 0) return;
+    for (const key of this.contacts.keys()) if (!this.moved.has(key)) this.still.add(key);
+    this.moved.clear();
+    this.sendMulti(this.movedAt);
   }
 
   /** Lift fingers where they last were. */
   lift(keys: Iterable<number>, t?: number): void {
+    const leaving = [...keys].filter((key) => this.contacts.has(key));
+    if (leaving.length > 0) this.flushMoves();
     let lifted: Contact | undefined;
-    for (const key of [...keys]) {
-      lifted = this.contacts.get(key) ?? lifted;
+    for (const key of leaving) {
+      lifted = this.contacts.get(key);
       this.contacts.delete(key);
+      this.still.delete(key);
     }
     if (!lifted) return;
     if (this.multi) this.sendMulti(t);
